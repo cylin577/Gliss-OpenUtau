@@ -28,7 +28,7 @@ jobs:
         with:
           python-version: '3.12'
           architecture: x64
-      - uses: astral-sh/setup-uv@v10
+      - uses: astral-sh/setup-uv@v10.4.2
       - name: Install CPU test dependencies
         run: |
           uv venv --python 3.12 .venv
@@ -83,7 +83,7 @@ jobs:
         with:
           python-version: '3.12'
           architecture: ${{ matrix.python_arch }}
-      - uses: astral-sh/setup-uv@v10
+      - uses: astral-sh/setup-uv@v10.4.2
       - name: Create virtual environment
         run: |
           uv venv --python 3.12 .venv
