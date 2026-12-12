@@ -9,6 +9,7 @@ internal sealed class PluginSettings {
     public string Lang { get; set; } = "auto";
     public string Preset { get; set; } = "";
     public int Steps { get; set; } = 16;
+    public string Device { get; set; } = "auto";
     public int Seed { get; set; } = 42;
     public double? Tension { get; set; }
     public double? Cfg { get; set; }

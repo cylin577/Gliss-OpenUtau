@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.Net.Http;
 using System.Text;
@@ -31,6 +32,8 @@ internal sealed class ConfigWindow : Window {
     private static readonly string[] JaPresetValues = { "", "ratio1", "ratio2", "ratio3", "ratio4", "ratio5" };
     private static readonly string[] RegularizeLabels = { "Smooth (recommended)", "Raw" };
     private static readonly string[] RegularizeValues = { "10ms_clean", "none" };
+    private static readonly string[] DeviceLabels = { "Auto", "CPU", "CUDA", "DirectML" };
+    private static readonly string[] DeviceValues = { "auto", "cpu", "cuda", "directml" };
 
     private readonly UProject project;
     private readonly UVoicePart part;
@@ -48,8 +51,10 @@ internal sealed class ConfigWindow : Window {
     private readonly CheckBox cfgCheck;
     private readonly NumericUpDown cfgNum;
     private readonly TextBox serverBox;
+    private readonly ComboBox deviceBox;
     private readonly TextBlock statusText;
     private readonly Button runButton;
+    private readonly Button benchmarkButton;
     private readonly CancellationTokenSource cts = new();
     private string[] presetValues = PresetValues;
 
@@ -104,8 +109,10 @@ internal sealed class ConfigWindow : Window {
             IsEnabled = settings.Cfg.HasValue, Width = 200, Height = 28
         };
         serverBox = new TextBox { Text = settings.ServerUrl, Width = 440, PlaceholderText = "http://127.0.0.1:8765" };
+        deviceBox = new ComboBox { ItemsSource = DeviceLabels, SelectedIndex = IndexOf(DeviceValues, settings.Device, 0), Width = 120 };
         statusText = new TextBlock { Text = "", TextWrapping = TextWrapping.Wrap, Foreground = Brushes.OrangeRed };
         runButton = new Button { Content = "Run", Width = 100, HorizontalAlignment = HorizontalAlignment.Right };
+        benchmarkButton = new Button { Content = "Benchmark", Width = 100, HorizontalAlignment = HorizontalAlignment.Right };
         var cancelButton = new Button { Content = "Cancel", Width = 100, HorizontalAlignment = HorizontalAlignment.Right };
 
         tensionCheck.IsCheckedChanged += (_, _) => tensionNum.IsEnabled = tensionCheck.IsChecked == true;
@@ -113,6 +120,7 @@ internal sealed class ConfigWindow : Window {
         langBox.SelectionChanged += (_, _) => UpdatePresetOptions();
         UpdatePresetOptions();
         runButton.Click += OnRun;
+        benchmarkButton.Click += OnBenchmark;
         cancelButton.Click += OnCancel;
 
         var panel = new StackPanel { Margin = new Thickness(16), Spacing = 8 };
@@ -124,6 +132,10 @@ internal sealed class ConfigWindow : Window {
         panel.Children.Add(Row("Smoothing", regularizeBox));
         panel.Children.Add(Row(tensionCheck, "Override tension", tensionNum));
         panel.Children.Add(Row(cfgCheck, "Override guidance (CFG)", cfgNum));
+        panel.Children.Add(Row(deviceBox, "Device", new TextBlock {
+            Text = "auto/cpu/cuda/directml", Width = 120, VerticalAlignment = VerticalAlignment.Center,
+            Foreground = Brushes.Gray
+        }));
         panel.Children.Add(Heading("Server"));
         panel.Children.Add(serverBox);
         panel.Children.Add(new TextBlock {
@@ -134,6 +146,7 @@ internal sealed class ConfigWindow : Window {
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8,
             HorizontalAlignment = HorizontalAlignment.Right };
         buttons.Children.Add(cancelButton);
+        buttons.Children.Add(benchmarkButton);
         buttons.Children.Add(runButton);
         panel.Children.Add(buttons);
         Content = panel;
@@ -151,11 +164,11 @@ internal sealed class ConfigWindow : Window {
         return row;
     }
 
-    private static StackPanel Row(CheckBox checkBox, string label, Control control) {
+    private static StackPanel Row(Control control1, string label, Control control2) {
         var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        row.Children.Add(checkBox);
+        row.Children.Add(control1);
         row.Children.Add(new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center });
-        row.Children.Add(control);
+        row.Children.Add(control2);
         return row;
     }
 
@@ -214,6 +227,7 @@ internal sealed class ConfigWindow : Window {
         settings.Tension = tensionCheck.IsChecked == true ? (double?)(tensionNum.Value ?? 1.0m) : null;
         settings.Cfg = cfgCheck.IsChecked == true ? (double?)(cfgNum.Value ?? 1.55m) : null;
         settings.ServerUrl = url;
+        settings.Device = DeviceValues[deviceBox.SelectedIndex];
 
         runButton.IsEnabled = false;
         try {
@@ -268,6 +282,47 @@ internal sealed class ConfigWindow : Window {
             statusText.Text = $"Unexpected server response: {ex.Message}";
         } finally {
             runButton.IsEnabled = true;
+            benchmarkButton.IsEnabled = true;
+        }
+    }
+
+    private async void OnBenchmark(object? sender, RoutedEventArgs e) {
+        runButton.IsEnabled = false;
+        benchmarkButton.IsEnabled = false;
+        statusText.Text = "Benchmarking server…";
+        try {
+            string url = serverBox.Text?.Trim() ?? "";
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
+                (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)) {
+                statusText.Text = "Enter a valid server URL, e.g. http://127.0.0.1:8765";
+                return;
+            }
+            settings.Lang = LangValues[langBox.SelectedIndex];
+            settings.Device = DeviceValues[deviceBox.SelectedIndex];
+            // Minimal UST for a single C4 note, 16 steps default
+            string ust = "[#SETTING]\nTempo=120\n\n[#0]\nLyric=a\nNoteNum=60\nLength=480\n\n[#TRACKEND]\n";
+            var request = ComputePitchEdit.BuildRequest(settings, ust);
+            var sw = Stopwatch.StartNew();
+            await PostAsync(new Uri(uri, "/infer"), request, cts.Token);
+            sw.Stop();
+            statusText.Text = $"Latency: {sw.ElapsedMilliseconds}ms. Server handles one request at a time. Maximum concurrent = 1. For faster rendering, select more notes together or use --device cuda with a compatible GPU.";
+        } catch (HttpRequestException) {
+            statusText.Text = "Cannot reach Gliss server. Start: python server/gliss_server.py --ckpt <path> --device cpu";
+        } catch (OperationCanceledException) {
+            statusText.Text = cts.IsCancellationRequested ? "Cancelled." : "Server timed out.";
+        } catch (InferHttpException ex) {
+            if (ex.Code == "server_busy") {
+                statusText.Text = "Server busy, try again.";
+            } else if ((int)ex.Status >= 500) {
+                statusText.Text = $"Server error: {ex.Message} (see server console)";
+            } else {
+                statusText.Text = $"Server error: {ex.Message}";
+            }
+        } catch (Exception ex) {
+            statusText.Text = $"Benchmark failed: {ex.Message}";
+        } finally {
+            runButton.IsEnabled = true;
+            benchmarkButton.IsEnabled = true;
         }
     }
 
