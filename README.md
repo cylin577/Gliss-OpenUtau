@@ -24,6 +24,17 @@ Get packages from [GitHub Releases](https://github.com/cylin577/Gliss-OpenUtau/r
 | `gliss-server-<version>-linux-arm64-cpu.zip` | Linux ARM64 | CPU | Supported |
 | `gliss-server-<version>-windows-x64-directml.zip` | Windows x64 | DirectML | **Experimental; correctness unverified** |
 
+Plugin-only packages contain `Gliss.ComputePitch/`, documentation, LICENSE, and NOTICE, without a server:
+
+| Package file | Platform |
+| --- | --- |
+| `gliss-plugin-<version>-windows-x64.zip` | Windows x64 |
+| `gliss-plugin-<version>-windows-arm64.zip` | Windows ARM64 |
+| `gliss-plugin-<version>-linux-x64.zip` | Linux x64 |
+| `gliss-plugin-<version>-linux-arm64.zip` | Linux ARM64 |
+
+The managed plugin DLL is RID-neutral and identical across platforms; the four names exist for convenience.
+
 **The checkpoint is separate and is not included in any ZIP.** Download [`gliss_v0.1.0_alpha1_v53.pt`](https://github.com/Lanhuace-Wan/Gliss/releases/download/v0.1.0-alpha.1/gliss_v0.1.0_alpha1_v53.pt) (124,661,896 bytes) from Lanhuace-Wan's upstream release. Its SHA-256 is:
 
 ```text
@@ -49,7 +60,7 @@ There is **no prebuilt CUDA package**. CUDA users should follow the source insta
    .\gliss-server\gliss-server.exe --ckpt C:\path\to\gliss_v0.1.0_alpha1_v53.pt --device cpu
    ```
    Wait for `Serving at http://127.0.0.1:8765`. Keep this process running while using the plugin.
-5. **Generate pitch in Lunai:** select a contiguous phrase, then choose **Piano roll → Batch Edits → External → Gliss: Compute Pitch** and press **Run**. The result appears in PITD; Ctrl+Z undoes the whole edit.
+5. **Generate pitch in Lunai:** select notes, then choose **Piano roll → Batch Edits → External → Gliss: Compute Pitch** and press **Run**. Non-contiguous selections and Ctrl+A are split into contiguous phrases, each inferred independently without cross-gap context. The result appears in PITD without replacing curves in gaps or on unselected notes; Ctrl+Z undoes the whole edit.
 
 See [plugin installation, controls, API, and limitations](docs/OPENUTAU_PLUGIN.md) before using remote servers or selections across tempo changes.
 

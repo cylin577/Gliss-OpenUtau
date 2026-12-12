@@ -53,6 +53,28 @@ jobs:
         run: dotnet build .openutau-lunai/OpenUtau.Core/OpenUtau.Core.csproj -c Release --nologo -p:OpenUtauOnnxBackend=Cpu
       - name: Build Gliss.ComputePitch
         run: dotnet build plugin/Gliss.ComputePitch/Gliss.ComputePitch.csproj -c Release --nologo -p:OpenUtauCorePath="$GITHUB_WORKSPACE/.openutau-lunai/OpenUtau.Core/bin/Release/net10.0/OpenUtau.Core.dll"
+      - name: Package plugin-only downloads
+        run: |
+          # The managed DLL is RID-neutral, so one build is correct for every platform name.
+          rm -rf stage release
+          mkdir -p stage/Gliss.ComputePitch/docs release
+          cp plugin/Gliss.ComputePitch/bin/Release/net10.0/Gliss.ComputePitch.{dll,deps.json,runtimeconfig.json,pdb} stage/Gliss.ComputePitch/
+          cp docs/OPENUTAU_PLUGIN.md stage/Gliss.ComputePitch/docs/
+          cp LICENSE NOTICE.md stage/Gliss.ComputePitch/
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            version="$GITHUB_REF_NAME"
+          else
+            version="dev-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          fi
+          for target in windows-x64 windows-arm64 linux-x64 linux-arm64; do
+            (cd stage && zip -q -r "../release/gliss-plugin-${version}-${target}.zip" Gliss.ComputePitch)
+          done
+      - name: Upload plugin-only packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: plugin-packages
+          path: release/gliss-plugin-*.zip
+          if-no-files-found: error
       - name: Upload plugin files
         uses: actions/upload-artifact@v7
         with:
@@ -196,18 +218,24 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Download all five packages
+      - name: Download all five server packages
         uses: actions/download-artifact@v8
         with:
           pattern: package-*
+          path: release
+          merge-multiple: true
+      - name: Download all four plugin-only packages
+        uses: actions/download-artifact@v8
+        with:
+          pattern: plugin-packages
           path: release
           merge-multiple: true
       - name: Verify package count
         run: |
           shopt -s nullglob
           files=(release/*.zip)
-          if (( ${#files[@]} != 5 )); then
-            printf 'Expected exactly 5 packages, found %s\n' "${#files[@]}" >&2
+          if (( ${#files[@]} != 9 )); then
+            printf 'Expected exactly 9 packages (5 server + 4 plugin), found %s\n' "${#files[@]}" >&2
             exit 1
           fi
       - name: Create GitHub Release

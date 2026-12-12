@@ -31,10 +31,6 @@ public sealed class ComputePitchEdit : BatchEdit {
             return;
         }
         var notes = selectedNotes.OrderBy(n => n.position).ToList();
-        if (!IsContiguous(notes)) {
-            ShowError("Select a contiguous phrase: unselected notes between selected notes would lose their pitch curve.");
-            return;
-        }
         var settings = PluginSettings.Load();
         var window = new ConfigWindow(project, part, notes, docManager, settings);
         var owner = (Application.Current?.ApplicationLifetime as IClassicDesktopStyleApplicationLifetime)?.MainWindow;
@@ -59,6 +55,18 @@ public sealed class ComputePitchEdit : BatchEdit {
         } else {
             window.Show();
         }
+    }
+
+    /// <summary>Splits a position-sorted selection into runs whose adjacent notes touch.</summary>
+    internal static List<List<UNote>> SplitRuns(List<UNote> notes) {
+        var runs = new List<List<UNote>>();
+        for (int i = 0; i < notes.Count; i++) {
+            if (i == 0 || notes[i - 1].End != notes[i].position) {
+                runs.Add(new List<UNote>());
+            }
+            runs[^1].Add(notes[i]);
+        }
+        return runs;
     }
 
     /// <summary>True when adjacent sorted notes touch (no unselected note between them).</summary>
@@ -153,10 +161,8 @@ public sealed class ComputePitchEdit : BatchEdit {
             points.Select(pair => (pair.Key, pair.Value)), descriptor);
         var newBreaks = oldBreaks.Where(b => b < minX || b > maxX).ToArray();
 
-        docManager.StartUndoGroup("gliss.compute_pitch");
         docManager.ExecuteCmd(new MergedSetCurveCommand(
             project, part, Ustx.PITD, oldXs, oldYs, oldBreaks, newXs, newYs, newBreaks));
-        docManager.EndUndoGroup();
     }
 }
 

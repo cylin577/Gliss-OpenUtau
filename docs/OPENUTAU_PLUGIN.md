@@ -4,14 +4,17 @@ The plugin is a thin client. It sends selected notes as a Mode2 UST over HTTP an
 
 ## Install a standalone package
 
-Download one package from [Gliss-OpenUtau Releases](https://github.com/cylin577/Gliss-OpenUtau/releases):
+Download a full server package or a plugin-only package from [Gliss-OpenUtau Releases](https://github.com/cylin577/Gliss-OpenUtau/releases):
 
-- `windows-x64-cpu`, `windows-arm64-cpu`, `linux-x64-cpu`, or `linux-arm64-cpu`
-- `windows-x64-directml` (**experimental**, Windows x64 only; inference correctness unverified)
+- Full server CPU: `gliss-server-<version>-windows-x64-cpu.zip`, `gliss-server-<version>-windows-arm64-cpu.zip`, `gliss-server-<version>-linux-x64-cpu.zip`, or `gliss-server-<version>-linux-arm64-cpu.zip`
+- Experimental full server: `gliss-server-<version>-windows-x64-directml.zip` (Windows x64 only; inference correctness unverified)
+- Plugin only: `gliss-plugin-<version>-windows-x64.zip`, `gliss-plugin-<version>-windows-arm64.zip`, `gliss-plugin-<version>-linux-x64.zip`, or `gliss-plugin-<version>-linux-arm64.zip`
 
-Each ZIP contains `gliss-server/`, `plugin/Gliss.ComputePitch/`, documentation, LICENSE, and NOTICE. It does **not** contain the checkpoint. Download the [upstream checkpoint](https://github.com/Lanhuace-Wan/Gliss/releases/download/v0.1.0-alpha.1/gliss_v0.1.0_alpha1_v53.pt) and verify SHA-256 `64e1502d59b9d1abe71a2b21ca6f0137ff0f2fa7c1d7af0d5fb48c415b28e081` before use.
+Each full server ZIP contains `gliss-server/`, `plugin/Gliss.ComputePitch/`, documentation, LICENSE, and NOTICE. Each plugin-only ZIP contains `Gliss.ComputePitch/` with the plugin, documentation, LICENSE, and NOTICE, but no server. The managed plugin DLL is RID-neutral and identical across the four plugin-only names; the platform names exist only for convenience.
 
-Copy the whole `plugin/Gliss.ComputePitch` directory into the host's `Plugins` folder:
+No ZIP contains the checkpoint. A full server or separate source installation still needs the [upstream checkpoint](https://github.com/Lanhuace-Wan/Gliss/releases/download/v0.1.0-alpha.1/gliss_v0.1.0_alpha1_v53.pt); verify SHA-256 `64e1502d59b9d1abe71a2b21ca6f0137ff0f2fa7c1d7af0d5fb48c415b28e081` before use.
+
+Copy the whole `Gliss.ComputePitch` directory from a plugin-only ZIP, or `plugin/Gliss.ComputePitch` from a full server ZIP, into the host's `Plugins` folder:
 
 | OpenUtau-Lunai installation | Plugin parent directory |
 | --- | --- |
@@ -19,7 +22,7 @@ Copy the whole `plugin/Gliss.ComputePitch` directory into the host's `Plugins` f
 | Windows installed | `Documents/OpenUtau-Lunai/Plugins/` |
 | Windows portable | `OpenUtau-Lunai-Data/Plugins/` |
 
-The plugin directory contains only `Gliss.ComputePitch.dll`, `.deps.json`, `.runtimeconfig.json`, and `.pdb`. It deliberately does not bundle Avalonia or `OpenUtau.Core.dll`: the host supplies those, and a private copy would break type identity. Lunai discovers batch edits recursively; no manifest is needed. Restart Lunai after copying the plugin if it was open.
+The plugin's runtime files are `Gliss.ComputePitch.dll`, `.deps.json`, `.runtimeconfig.json`, and `.pdb`; plugin-only ZIPs also include documentation and license files. The directory deliberately does not bundle Avalonia or `OpenUtau.Core.dll`: the host supplies those, and a private copy would break type identity. Lunai discovers batch edits recursively; no manifest is needed. Restart Lunai after copying the plugin if it was open.
 
 ## Start the server
 
@@ -52,10 +55,10 @@ DirectML is maintenance-mode software pinned to torch 2.4.1 and torchvision 0.19
 ## Use the plugin
 
 1. Open a project in OpenUtau-Lunai.
-2. Select a contiguous run of notes, preferably a complete musical phrase. Gaps and unselected notes inside the selection are rejected.
+2. Select one or more phrases; non-contiguous selections and Ctrl+A are supported. The selection is split at every gap into contiguous runs.
 3. Choose **Piano roll → Batch Edits → External → Gliss: Compute Pitch** (also available from the selected-notes context menu).
-4. Adjust the controls and press **Run**.
-5. Returned pitch appears as PITD points. The edit is one undo group named `gliss.compute_pitch`; Ctrl+Z removes it in one step. A failed response or note-count mismatch writes nothing.
+4. Adjust the controls and press **Run**. Each run is inferred independently, without context from notes across a gap.
+5. Returned pitch appears as PITD points. Existing PITD in gaps and on unselected notes is left untouched. The whole edit is one undo group named `gliss.compute_pitch`; Ctrl+Z removes it in one step. A failed response or note-count mismatch writes nothing.
 
 After a successful run, settings are saved as `settings.json` inside the installed `Gliss.ComputePitch` plugin directory.
 
@@ -111,9 +114,9 @@ The body limit is 8 MiB. The server accepts plain HTTP without authentication or
 
 ## Limitations
 
-- **Contiguous selections only.** Unselected notes between selected notes would lose authored PITD during range replacement, so the plugin rejects them. Edit separate runs independently.
+- **Independent phrases.** Non-contiguous selections and Ctrl+A are split into contiguous runs. Each run is inferred independently with no cross-gap context; PITD in gaps and on unselected notes is not replaced.
 - **PITD, not PITO.** The plugin writes normal editable PITD. Tracks routed to rendered PITO may not audibly use that curve; PITO is not written.
-- **Tempo changes.** Only the BPM at the first selected note enters the temporary UST. A selection spanning tempo changes can develop millisecond timing and contour drift.
+- **Tempo changes.** Only the BPM at the first note of each run enters its temporary UST. A run spanning tempo changes can develop millisecond timing and contour drift.
 - **Selection context.** Unselected neighbors are not sent, so previous/next-note context is lost. Select a whole phrase for natural scoops and landings.
 - **Short and silent notes.** Notes shorter than 20 ticks are skipped on writeback. Rests and breath notes receive no curve points.
 - **DirectML.** Packaging is checked in CI, but real DirectML inference and numerical correctness are not.

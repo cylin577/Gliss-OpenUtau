@@ -216,16 +216,31 @@ internal sealed class ConfigWindow : Window {
         settings.ServerUrl = url;
 
         runButton.IsEnabled = false;
-        statusText.Text = "Computing…";
         try {
-            string ust = ComputePitchEdit.BuildUst(project, part, notes);
-            var request = ComputePitchEdit.BuildRequest(settings, ust);
-            var response = await PostAsync(new Uri(uri, "/infer"), request, cts.Token);
+            var runs = ComputePitchEdit.SplitRuns(notes);
+            var responses = new List<InferResponse>(runs.Count);
+            for (int i = 0; i < runs.Count; i++) {
+                if (cts.IsCancellationRequested) {
+                    statusText.Text = "Cancelled.";
+                    return;
+                }
+                statusText.Text = $"Computing phrase {i + 1}/{runs.Count}…";
+                string ust = ComputePitchEdit.BuildUst(project, part, runs[i]);
+                var request = ComputePitchEdit.BuildRequest(settings, ust);
+                responses.Add(await PostAsync(new Uri(uri, "/infer"), request, cts.Token));
+            }
             if (cts.IsCancellationRequested) {
                 statusText.Text = "Cancelled.";
                 return;
             }
-            ComputePitchEdit.ApplyContours(project, part, notes, response, docManager);
+            docManager.StartUndoGroup("gliss.compute_pitch");
+            try {
+                for (int i = 0; i < runs.Count; i++) {
+                    ComputePitchEdit.ApplyContours(project, part, runs[i], responses[i], docManager);
+                }
+            } finally {
+                docManager.EndUndoGroup();
+            }
             settings.Save();
             Close();
         } catch (HttpRequestException) {

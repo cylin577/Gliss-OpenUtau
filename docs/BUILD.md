@@ -37,6 +37,8 @@ Gliss.ComputePitch.pdb
 
 Do not add Avalonia or OpenUtau.Core.dll to the plugin directory; the host must provide them.
 
+CI also stages these outputs with `docs/OPENUTAU_PLUGIN.md`, `LICENSE`, and `NOTICE.md` in the four plugin-only ZIPs listed below. The managed DLL is RID-neutral and identical across platforms; the four names exist for convenience and do not require four builds.
+
 ## Unit tests
 
 From the repository root:
@@ -117,18 +119,22 @@ It starts the frozen process on an ephemeral port, waits up to 180 seconds for `
 `.github/workflows/build.yml` runs on main pushes, pull requests, `v*` tags, and manual dispatch:
 
 1. **test** installs CPU torch on Ubuntu 24.04 and runs unit tests without a checkpoint.
-2. **plugin** builds the pinned Lunai Core reference and uploads only the four plugin outputs.
+2. **plugin** builds the pinned Lunai Core reference once, uploads the four raw plugin outputs for full server packages, and creates four plugin-only ZIPs. The managed DLL is RID-neutral, so all platform-named ZIPs contain the same build.
 3. **build-server** runs a non-fail-fast five-row matrix: Windows x64/ARM64 CPU, Linux x64/ARM64 CPU, and Windows x64 experimental DirectML. It verifies torch versions, reruns tests, freezes the server, stages plugin and docs, and packages the ZIP.
 4. CPU rows download the checkpoint into runner temp storage, verify size and SHA-256, and run the frozen inference smoke test. DirectML runs `--help` and native-file checks only.
-5. **release** runs only for `v*` tags, requires exactly five ZIPs, and creates a GitHub Release. Tags containing a hyphen become prereleases.
+5. **release** runs only for `v*` tags, requires exactly nine ZIPs (five server and four plugin-only), and creates a GitHub Release. Tags containing a hyphen become prereleases.
 
-Linux packaging uses `zip -y` to preserve symlinks; Windows uses Compress-Archive. Every package has a 1.9 GiB guard. Package names are:
+Linux server packaging uses `zip -y` to preserve symlinks; Windows uses Compress-Archive. Every server package has a 1.9 GiB guard. Package names are:
 
 ```text
 gliss-server-<version>-<target>-<backend>.zip
+gliss-plugin-<version>-windows-x64.zip
+gliss-plugin-<version>-windows-arm64.zip
+gliss-plugin-<version>-linux-x64.zip
+gliss-plugin-<version>-linux-arm64.zip
 ```
 
-Non-tag builds use `dev-<run_number>-<run_attempt>` as `<version>`; tags use the tag name.
+The plugin-only DLL is identical across all four platform names because it is managed and RID-neutral. Non-tag builds use `dev-<run_number>-<run_attempt>` as `<version>`; tags use the tag name.
 
 ## Publish a release
 
