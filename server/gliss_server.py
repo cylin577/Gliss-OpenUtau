@@ -40,11 +40,25 @@ MAX_BODY = 8 * 1024 * 1024
 LANGS = ("auto", "zh", "ja")
 REGULARIZE_MODES = ("10ms_clean", "none")
 
-# Resident model + a single lock that serialises inference. Tests replace
-# infer_pbir with a stub and leave _model as None.
+# Resident model (kept as infer_pbir's keyword-only fallback) plus the
+# multi-worker pool. Tests replace infer_pbir with a stub and reconfigure
+# MODELS / _sem / WORKERS themselves.
 _model = None
 _device: Optional[torch.device] = None
+WORKERS = 1
+MODELS: list = []
+_sem = threading.Semaphore(WORKERS)
 _lock = threading.Lock()
+_model_idx = 0
+
+
+def _pick_model():
+    """Round-robin pick of a loaded model instance (mutex protects the cursor)."""
+    global _model_idx
+    with _lock:
+        model = MODELS[_model_idx]
+        _model_idx = (_model_idx + 1) % len(MODELS)
+    return model
 
 
 class RequestError(Exception):
@@ -78,9 +92,11 @@ def infer_pbir(
     cfg: Optional[float],
     regularize: str,
     device: Optional[torch.device] = None,
+    model: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Module-level wrapper around Gliss inference, so it can be monkeypatched."""
-    if _model is None:
+    model = model or _model
+    if model is None:
         raise RuntimeError("Model is not loaded")
     if lang == "zh":
         preset_name = preset or "balanced"
@@ -97,7 +113,7 @@ def infer_pbir(
     if cfg is not None:
         cfg_s = float(cfg)
     return predict_song_with_gliss_v5(
-        model=_model,
+        model=model,
         pbir_doc=base_doc,
         lang=lang,
         neume_doc=None,
@@ -227,6 +243,7 @@ def run_inference(req: Dict[str, Any]) -> Dict[str, Any]:
         base_doc = ust_to_pbir_doc(ust_path, lang=lang)
         if not any(not _is_silence(n) for n in base_doc.get("notes", [])):
             raise RequestError("bad_request", "Input UST contains 0 voiced singing notes")
+        model = _pick_model()
         pred_doc = infer_pbir(
             base_doc,
             lang=lang,
@@ -236,6 +253,7 @@ def run_inference(req: Dict[str, Any]) -> Dict[str, Any]:
             tension=req["tension"],
             cfg=req["cfg"],
             regularize=req["regularize"],
+            model=model,
         )
     finally:
         ust_path.unlink(missing_ok=True)
@@ -272,7 +290,7 @@ class GlissHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
         if self.path == "/health":
-            self._send_json(200, {"status": "ok", "version": VERSION})
+            self._send_json(200, {"status": "ok", "version": VERSION, "workers": WORKERS})
         else:
             self._error(404, "not_found", "Unknown path")
 
@@ -313,8 +331,8 @@ class GlissHandler(BaseHTTPRequestHandler):
             self._error(400, exc.code, exc.message)
             return
 
-        if not _lock.acquire(timeout=1.0):
-            self._error(409, "server_busy", "Another inference is running; try again")
+        if not _sem.acquire(timeout=1.0):
+            self._error(409, "server_busy", "All workers are busy; try again shortly")
             return
         try:
             result = run_inference(req)
@@ -325,7 +343,7 @@ class GlissHandler(BaseHTTPRequestHandler):
             traceback.print_exc(file=sys.stderr)
             self._error(500, "infer_failed", str(exc))
         finally:
-            _lock.release()
+            _sem.release()
 
     def log_message(self, fmt: str, *args: Any) -> None:
         sys.stderr.write("[Gliss HTTP] " + (fmt % args) + "\n")
@@ -335,23 +353,36 @@ def main(argv: Optional[list[str]] = None) -> None:
     parser = argparse.ArgumentParser(description="Gliss inference HTTP server for OpenUtau")
     parser.add_argument("--ckpt", type=Path, required=True, help="Gliss v5 checkpoint (.pt)")
     parser.add_argument("--device", choices=["auto", "cpu", "cuda", "directml"], default="auto")
+    parser.add_argument("--workers", type=int, default=1, help="Number of parallel model workers (default 1; min 1)")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args(argv)
 
     if not args.ckpt.is_file():
         parser.error(f"Checkpoint not found: {args.ckpt}")
+    if args.workers < 1:
+        parser.error("--workers must be >= 1")
     try:
         import pypinyin  # noqa: F401
     except ImportError:
         print("[Gliss] Missing dependency 'pypinyin'. Install with: pip install pypinyin", file=sys.stderr)
         sys.exit(2)
 
-    global _model, _device
+    global _model, _device, WORKERS, MODELS, _sem, _model_idx
     _device = resolve_device(args.device)
-    print(f"[Gliss] Loading checkpoint {args.ckpt.name} on {_device}...", flush=True)
-    _model, meta = load_gliss_v5_checkpoint(args.ckpt, device=_device, strict=True)
-    _model.eval()
+    WORKERS = args.workers
+    _sem = threading.Semaphore(WORKERS)
+    _model_idx = 0
+    print(f"[Gliss] Loading checkpoint {args.ckpt.name} on {_device} (workers={WORKERS})...", flush=True)
+    MODELS = []
+    meta = None
+    for i in range(WORKERS):
+        model, meta = load_gliss_v5_checkpoint(args.ckpt, device=_device, strict=True)
+        model.eval()
+        MODELS.append(model)
+        print(f"[Gliss] Loaded worker {i + 1}/{WORKERS}", flush=True)
+    if WORKERS == 1:
+        torch.set_num_threads(1)
     print(f"[Gliss] Loaded arch={meta.get('arch_version')} (epoch={meta.get('epoch')})", flush=True)
 
     server = ThreadingHTTPServer((args.host, args.port), GlissHandler)

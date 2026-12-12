@@ -6,6 +6,7 @@ import json
 import socket
 import sys
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -51,13 +52,32 @@ def _stub_infer(base_doc, **kwargs):
     }
 
 
+def _slow_stub_infer(base_doc, **kwargs):
+    time.sleep(0.05)  # ~50 ms of inference work
+    contour = [0.0] * 64
+    contour[20] = 3.5
+    return {
+        "notes": [
+            {"dur_ms": 1000, "length_ticks": 480, "pitch_contour_64": contour},
+        ]
+    }
+
+
 class GlissServerTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls._orig_infer = gliss_server.infer_pbir
         cls._orig_model = gliss_server._model
+        cls._orig_workers = gliss_server.WORKERS
+        cls._orig_models = gliss_server.MODELS
+        cls._orig_sem = gliss_server._sem
+        cls._orig_model_idx = gliss_server._model_idx
         gliss_server.infer_pbir = _stub_infer
         gliss_server._model = None
+        gliss_server.WORKERS = 1
+        gliss_server.MODELS = [None]
+        gliss_server._sem = threading.Semaphore(1)
+        gliss_server._model_idx = 0
         cls.httpd = gliss_server.ThreadingHTTPServer(("127.0.0.1", 0), gliss_server.GlissHandler)
         cls.host, cls.port = cls.httpd.server_address[:2]
         cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
@@ -67,6 +87,10 @@ class GlissServerTest(unittest.TestCase):
     def tearDownClass(cls):
         gliss_server.infer_pbir = cls._orig_infer
         gliss_server._model = cls._orig_model
+        gliss_server.WORKERS = cls._orig_workers
+        gliss_server.MODELS = cls._orig_models
+        gliss_server._sem = cls._orig_sem
+        gliss_server._model_idx = cls._orig_model_idx
         cls.httpd.shutdown()
         cls.httpd.server_close()
         cls.thread.join(timeout=2)
@@ -84,7 +108,7 @@ class GlissServerTest(unittest.TestCase):
     def test_health(self):
         status, body = self.request("GET", "/health")
         self.assertEqual(status, 200)
-        self.assertEqual(body, {"status": "ok", "version": 1})
+        self.assertEqual(body, {"status": "ok", "version": 1, "workers": 1})
 
     def test_directml_missing_module(self):
         with mock.patch.dict(sys.modules, {"torch_directml": None}):
@@ -202,6 +226,118 @@ class GlissServerTest(unittest.TestCase):
             self.assertEqual(payload["error"]["code"], "not_found")
             response.close()
             self.assertEqual(sock.recv(1), b"")
+
+
+class GlissServerWorkersTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._saved = {
+            "infer_pbir": gliss_server.infer_pbir,
+            "_model": gliss_server._model,
+            "WORKERS": gliss_server.WORKERS,
+            "MODELS": gliss_server.MODELS,
+            "_sem": gliss_server._sem,
+            "_lock": gliss_server._lock,
+            "_model_idx": gliss_server._model_idx,
+        }
+        gliss_server.WORKERS = 2
+        gliss_server.MODELS = [None, None]
+        gliss_server._sem = threading.Semaphore(2)
+        gliss_server._lock = threading.Lock()
+        gliss_server._model_idx = 0
+        gliss_server._model = None
+        gliss_server.infer_pbir = _slow_stub_infer
+        cls.httpd = gliss_server.ThreadingHTTPServer(("127.0.0.1", 0), gliss_server.GlissHandler)
+        cls.host, cls.port = cls.httpd.server_address[:2]
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        saved = cls._saved
+        gliss_server.infer_pbir = saved["infer_pbir"]
+        gliss_server._model = saved["_model"]
+        gliss_server.WORKERS = saved["WORKERS"]
+        gliss_server.MODELS = saved["MODELS"]
+        gliss_server._sem = saved["_sem"]
+        gliss_server._lock = saved["_lock"]
+        gliss_server._model_idx = saved["_model_idx"]
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls.thread.join(timeout=2)
+
+    def request(self, method, path, payload=None, raw=None):
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=5)
+        body = raw if raw is not None else (json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None)
+        headers = {"Content-Type": "application/json"} if body is not None else {}
+        conn.request(method, path, body=body, headers=headers)
+        resp = conn.getresponse()
+        data = resp.read().decode("utf-8")
+        conn.close()
+        return resp.status, json.loads(data)
+
+    def test_health_reports_workers(self):
+        status, body = self.request("GET", "/health")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"status": "ok", "version": 1, "workers": 2})
+
+    def test_two_concurrent_infers_both_succeed(self):
+        outcomes = {}
+
+        def infer(name):
+            outcomes[name] = self.request("POST", "/infer", dict(PAYLOAD))
+
+        t1 = threading.Thread(target=infer, args=("a",))
+        t2 = threading.Thread(target=infer, args=("b",))
+        t1.start()
+        t2.start()
+        t1.join(timeout=10)
+        t2.join(timeout=10)
+        self.assertFalse(t1.is_alive(), "worker a did not finish")
+        self.assertFalse(t2.is_alive(), "worker b did not finish")
+        self.assertEqual(outcomes["a"][0], 200, outcomes["a"])
+        self.assertEqual(outcomes["b"][0], 200, outcomes["b"])
+
+    def test_workers_one_409s_on_contention(self):
+        saved = {
+            "WORKERS": gliss_server.WORKERS,
+            "MODELS": gliss_server.MODELS,
+            "_sem": gliss_server._sem,
+            "infer_pbir": gliss_server.infer_pbir,
+        }
+        started = threading.Event()
+        release = threading.Event()
+
+        def delayed(base_doc, **kwargs):
+            started.set()
+            release.wait(timeout=2)
+            return _stub_infer(base_doc, **kwargs)
+
+        gliss_server.WORKERS = 1
+        gliss_server.MODELS = [None]
+        gliss_server._sem = threading.Semaphore(1)
+        gliss_server._model_idx = 0
+        gliss_server.infer_pbir = delayed
+        outcome = {}
+
+        def first():
+            outcome["result"] = self.request("POST", "/infer", dict(PAYLOAD))
+
+        try:
+            worker = threading.Thread(target=first)
+            worker.start()
+            self.assertTrue(started.wait(timeout=2))
+            status, body = self.request("POST", "/infer", dict(PAYLOAD))
+            self.assertEqual(status, 409, body)
+            self.assertEqual(body["error"]["code"], "server_busy")
+        finally:
+            release.set()
+            worker.join(timeout=3)
+            gliss_server.WORKERS = saved["WORKERS"]
+            gliss_server.MODELS = saved["MODELS"]
+            gliss_server._sem = saved["_sem"]
+            gliss_server.infer_pbir = saved["infer_pbir"]
+        self.assertEqual(outcome["result"][0], 200)
 
 
 if __name__ == "__main__":

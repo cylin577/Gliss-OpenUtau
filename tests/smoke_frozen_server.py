@@ -69,7 +69,7 @@ def main():
                         raise RuntimeError(f"Server exited during startup with code {process.returncode}")
                     try:
                         health = request(f"{base_url}/health")
-                        if health == {"status": "ok", "version": 1}:
+                        if health.get("status") == "ok" and health.get("version") == 1:
                             break
                     except (OSError, ValueError):
                         pass

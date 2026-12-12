@@ -45,10 +45,11 @@ Flags:
 
 - `--ckpt` (required): path to the Gliss v5 checkpoint.
 - `--device`: `auto` (default), `cpu`, `cuda`, or `directml`. `auto` chooses CUDA when available, otherwise CPU; it never chooses DirectML. Explicit `cuda` fails fast when unavailable. Explicit `directml` lazily imports torch-directml and reports an install hint when missing.
+- `--workers`: default `1` (minimum 1). Loads this many independent model instances and runs inferences in parallel, round-robin across workers. When every worker is busy, new requests wait up to 1 second and then receive `409 server_busy`. Each worker holds a full copy of the checkpoint, so memory scales with `--workers`.
 - `--host`: default `127.0.0.1`.
 - `--port`: default `8765`.
 
-The checkpoint loads once and stays in memory. `Serving at http://...` means the server is ready. `curl http://127.0.0.1:8765/health` should return `{"status":"ok","version":1}`.
+The checkpoint loads once per worker and stays in memory. `Serving at http://...` means the server is ready. `curl http://127.0.0.1:8765/health` should return `{"status":"ok","version":1,"workers":1}`.
 
 DirectML is maintenance-mode software pinned to torch 2.4.1 and torchvision 0.19.1. Gliss uses scaled dot-product attention, and DirectML correctness has not been verified. If it fails, switch to the CPU package.
 
@@ -79,7 +80,7 @@ After a successful run, settings are saved as `settings.json` inside the install
 
 ### `GET /health`
 
-Returns `{"status":"ok","version":1}`.
+Returns `{"status":"ok","version":1,"workers":N}` where N is the `--workers` count.
 
 ### `POST /infer`
 
@@ -107,8 +108,14 @@ Errors have the form `{"error":{"code":"...","message":"..."}}`:
 
 - 400 `bad_request`
 - 404 `not_found`
-- 409 `server_busy` when another inference holds the lock
+- 409 `server_busy` when all workers are busy (after waiting up to 1 second)
 - 500 `infer_failed`
+
+## Concurrency
+
+`--workers N` starts N independent model instances. Each inference takes a free worker (round-robin) and holds it for the duration of inference, so up to N inferences run in parallel. Requests arriving while all workers are busy wait up to 1 second; if none frees up, they get `409 server_busy`.
+
+`--workers 1` (the default) serializes inference exactly as before and pins PyTorch to one thread via `torch.set_num_threads(1)`. With `--workers > 1`, every worker is a full copy of the checkpoint, so RAM usage scales roughly linearly with N; pick N to match your CPU cores and memory budget.
 
 The body limit is 8 MiB. The server accepts plain HTTP without authentication or encryption; do not expose it to the public internet.
 

@@ -97,9 +97,13 @@ The plugin exposes language, style preset, refinement steps (4–128), random se
 
 The server provides:
 
-- `GET /health` → `{"status":"ok","version":1}`.
+- `GET /health` → `{"status":"ok","version":1,"workers":N}` where N is `--workers` (default 1).
 - `POST /infer` → accepts version, language, preset, inference controls, and a Mode2 UST string; returns one 64-point contour and matching time grid per input note.
-- Only one inference runs at a time. Errors use a structured `error.code` and `error.message` response.
+- Up to `--workers` inferences run in parallel on separate model instances; when all workers are busy, requests get `409 server_busy`. Errors use a structured `error.code` and `error.message` response.
+
+## Server concurrency
+
+`--workers N` (default 1) loads N independent copies of the model. Each inference takes the next worker round-robin and holds it until inference finishes, so up to N inferences run at the same time. Requests arriving when every worker is busy wait up to 1 second, then receive `409 server_busy`. `--workers 1` serializes inference (the previous behavior) and pins PyTorch to one thread with `torch.set_num_threads(1)`. Each worker holds a full checkpoint copy, so memory scales with N — pick N to match your CPU cores and RAM, e.g. `--device cpu --workers 2` on a multicore machine.
 
 The full request schema and all caveats are in [docs/OPENUTAU_PLUGIN.md](docs/OPENUTAU_PLUGIN.md).
 
