@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <EnableDynamicLoading>true</EnableDynamicLoading>
+    <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
+    <AssemblyName>Gliss.ComputePitch</AssemblyName>
+    <OpenUtauCorePath Condition="'$(OpenUtauCorePath)' == ''">$(MSBuildProjectDirectory)/refs/OpenUtau.Core.dll</OpenUtauCorePath>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="OpenUtau.Core">
+      <HintPath>$(OpenUtauCorePath)</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <PackageReference Include="Avalonia" Version="12.1.3" ExcludeAssets="runtime" PrivateAssets="all" />
+  </ItemGroup>
+  <Target Name="RequireOpenUtauCore" BeforeTargets="ResolveReferences">
+    <Error Condition="!Exists('$(OpenUtauCorePath)')" Text="OpenUtau.Core.dll was not found at '$(OpenUtauCorePath)'. Build OpenUtau-Lunai and pass /p:OpenUtauCorePath=/absolute/path/to/OpenUtau.Core.dll, or copy the DLL to plugin/Gliss.ComputePitch/refs/OpenUtau.Core.dll." />
+  </Target>
+</Project>

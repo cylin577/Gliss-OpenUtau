@@ -18,6 +18,13 @@ hf-download-env/
 
 # Local Datasets, Checkpoints, Binaries & Export Artifacts
 bin/
+**/obj/
+build/
+dist/
+artifacts/
+release/
+.openutau-lunai/
+plugin/Gliss.ComputePitch/refs/
 data/
 checkpoints/
 gliss_outputs/
@@ -25,9 +32,7 @@ gliss_out/
 gliss_v*_work/
 neume_outputs/
 configs/
-docs/
 scripts/
-tests/
 HANDOFF.md
 
 # Large Weights, Audio & Third-Party Score Files

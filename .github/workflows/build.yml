@@ -1,0 +1,219 @@
+name: Build and test
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CHECKPOINT_URL: https://github.com/Lanhuace-Wan/Gliss/releases/download/v0.1.0-alpha.1/gliss_v0.1.0_alpha1_v53.pt
+  CHECKPOINT_SHA256: 64e1502d59b9d1abe71a2b21ca6f0137ff0f2fa7c1d7af0d5fb48c415b28e081
+  CHECKPOINT_SIZE: 124661896
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - uses: astral-sh/setup-uv@v10
+      - name: Install CPU test dependencies
+        run: |
+          uv venv --python 3.12 .venv
+          uv pip install --python .venv -r requirements.txt torch==2.15.0 --torch-backend=cpu
+      - name: Run unit tests
+        run: .venv/bin/python -m unittest discover -s tests -v
+
+  plugin:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check out pinned OpenUtau-Lunai
+        uses: actions/checkout@v7
+        with:
+          repository: keirokeer/OpenUtau-lunai
+          ref: 60fed8ca675bacf342b07831f754000224fb2c90
+          path: .openutau-lunai
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - name: Build OpenUtau.Core
+        run: dotnet build .openutau-lunai/OpenUtau.Core/OpenUtau.Core.csproj -c Release --nologo -p:OpenUtauOnnxBackend=Cpu
+      - name: Build Gliss.ComputePitch
+        run: dotnet build plugin/Gliss.ComputePitch/Gliss.ComputePitch.csproj -c Release --nologo -p:OpenUtauCorePath="$GITHUB_WORKSPACE/.openutau-lunai/OpenUtau.Core/bin/Release/net10.0/OpenUtau.Core.dll"
+      - name: Upload plugin files
+        uses: actions/upload-artifact@v7
+        with:
+          name: gliss-plugin
+          if-no-files-found: error
+          path: |
+            plugin/Gliss.ComputePitch/bin/Release/net10.0/Gliss.ComputePitch.dll
+            plugin/Gliss.ComputePitch/bin/Release/net10.0/Gliss.ComputePitch.deps.json
+            plugin/Gliss.ComputePitch/bin/Release/net10.0/Gliss.ComputePitch.runtimeconfig.json
+            plugin/Gliss.ComputePitch/bin/Release/net10.0/Gliss.ComputePitch.pdb
+
+  build-server:
+    needs: [test, plugin]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2025, target: windows-x64, backend: cpu, python_arch: x64, expected_torch: 2.15.0 }
+          - { os: windows-11-arm, target: windows-arm64, backend: cpu, python_arch: arm64, expected_torch: 2.15.0 }
+          - { os: ubuntu-24.04, target: linux-x64, backend: cpu, python_arch: x64, expected_torch: 2.15.0 }
+          - { os: ubuntu-24.04-arm, target: linux-arm64, backend: cpu, python_arch: arm64, expected_torch: 2.15.0 }
+          - { os: windows-2025, target: windows-x64, backend: directml, python_arch: x64, expected_torch: 2.4.1 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          architecture: ${{ matrix.python_arch }}
+      - uses: astral-sh/setup-uv@v10
+      - name: Create virtual environment
+        run: |
+          uv venv --python 3.12 .venv
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            echo "PYTHON=.venv/Scripts/python.exe" >> "$GITHUB_ENV"
+          else
+            echo "PYTHON=.venv/bin/python" >> "$GITHUB_ENV"
+          fi
+      - name: Install CPU dependencies
+        if: matrix.backend == 'cpu' && matrix.target != 'windows-arm64'
+        run: uv pip install --python .venv -r requirements.txt torch==2.15.0 --torch-backend=cpu pyinstaller==6.22.3 pyinstaller-hooks-contrib==2026.11
+      - name: Install Windows ARM64 CPU dependencies
+        if: matrix.target == 'windows-arm64'
+        run: uv pip install --python .venv --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple -r requirements.txt torch==2.15.0 pyinstaller==6.22.3 pyinstaller-hooks-contrib==2026.11
+      - name: Install DirectML dependencies in one resolver transaction
+        if: matrix.backend == 'directml'
+        run: uv pip install --python .venv -r requirements.txt torch==2.4.1 torchvision==0.19.1 torch-directml==0.2.5.dev240914 'numpy<2' pyinstaller==6.22.3 pyinstaller-hooks-contrib==2026.11
+      - name: Verify dependencies and run unit tests
+        run: |
+          "$PYTHON" -c "import torch; actual = torch.__version__.split('+')[0]; assert actual == '${{ matrix.expected_torch }}', actual; print('torch', torch.__version__)"
+          if [[ "${{ matrix.backend }}" == "directml" ]]; then
+            "$PYTHON" -c "import torch_directml; print('torch-directml import OK; no device created')"
+          fi
+          "$PYTHON" -m unittest discover -s tests -v
+          uv cache clean
+      - name: Freeze onedir server
+        run: |
+          "$PYTHON" -m PyInstaller --noconfirm --clean --distpath dist --workpath build packaging/gliss_server.spec
+      - name: Stage server, plugin, and documentation
+        run: |
+          rm -rf build
+          mkdir -p stage/docs
+          mv dist/gliss-server stage/gliss-server
+          cp README.md LICENSE NOTICE.md stage/
+          cp docs/OPENUTAU_PLUGIN.md stage/docs/
+      - name: Download plugin into package
+        uses: actions/download-artifact@v8
+        with:
+          name: gliss-plugin
+          path: stage/plugin/Gliss.ComputePitch
+      - name: Download verified CPU smoke-test checkpoint
+        if: matrix.backend == 'cpu'
+        run: |
+          curl --fail --location --retry 5 --retry-all-errors "$CHECKPOINT_URL" --output "$RUNNER_TEMP/gliss_v0.1.0_alpha1_v53.pt"
+          python - <<'PY'
+          import hashlib
+          import os
+          from pathlib import Path
+          path = Path(os.environ['RUNNER_TEMP']) / 'gliss_v0.1.0_alpha1_v53.pt'
+          assert path.stat().st_size == int(os.environ['CHECKPOINT_SIZE']), 'Checkpoint size mismatch'
+          digest = hashlib.sha256(path.read_bytes()).hexdigest()
+          assert digest == os.environ['CHECKPOINT_SHA256'], f'Checkpoint SHA-256 mismatch: {digest}'
+          print('Checkpoint size and SHA-256 verified')
+          PY
+      - name: Smoke-test frozen CPU server
+        if: matrix.backend == 'cpu'
+        timeout-minutes: 8
+        run: |
+          server=stage/gliss-server/gliss-server
+          if [[ "$RUNNER_OS" == "Windows" ]]; then server="${server}.exe"; fi
+          python tests/smoke_frozen_server.py --server "$server" --ckpt "$RUNNER_TEMP/gliss_v0.1.0_alpha1_v53.pt" --device cpu
+      - name: Check experimental DirectML package statically
+        if: matrix.backend == 'directml'
+        run: |
+          stage/gliss-server/gliss-server.exe --help
+          test -f stage/gliss-server/_internal/torch_directml/DirectML.dll
+          native=(stage/gliss-server/_internal/torch_directml_native.*.pyd)
+          if [[ ! -e "${native[0]}" ]]; then
+            echo "Missing frozen torch_directml_native.*.pyd" >&2
+            exit 1
+          fi
+      - name: Package server
+        run: |
+          mkdir -p release
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            version="$GITHUB_REF_NAME"
+          else
+            version="dev-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          fi
+          archive="gliss-server-${version}-${{ matrix.target }}-${{ matrix.backend }}.zip"
+          echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            powershell.exe -NoProfile -Command "Compress-Archive -Path 'stage/*' -DestinationPath 'release/$archive' -Force"
+          else
+            (cd stage && zip -y -q -r "../release/$archive" .)
+          fi
+      - name: Enforce GitHub release size guard
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          path = Path('release') / os.environ['ARCHIVE']
+          size = path.stat().st_size
+          limit = int(1.9 * 1024 ** 3)
+          print(f'{path}: {size / 1024 ** 3:.3f} GiB (limit {limit / 1024 ** 3:.3f} GiB)')
+          if size > limit:
+              raise SystemExit(f'Archive exceeds the 1.9 GiB guard: {size} bytes')
+          PY
+      - name: Upload packaged server
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-${{ matrix.target }}-${{ matrix.backend }}
+          path: release/*.zip
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-server
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download all five packages
+        uses: actions/download-artifact@v8
+        with:
+          pattern: package-*
+          path: release
+          merge-multiple: true
+      - name: Verify package count
+        run: |
+          shopt -s nullglob
+          files=(release/*.zip)
+          if (( ${#files[@]} != 5 )); then
+            printf 'Expected exactly 5 packages, found %s\n' "${#files[@]}" >&2
+            exit 1
+          fi
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          args=(--repo "$GITHUB_REPOSITORY" --title "Gliss OpenUtau $GITHUB_REF_NAME" --generate-notes --verify-tag)
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then args+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" release/*.zip "${args[@]}"

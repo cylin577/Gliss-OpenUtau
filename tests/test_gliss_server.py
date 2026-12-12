@@ -1,0 +1,208 @@
+"""Fast HTTP-level tests for gliss_server (no checkpoint load, no GPU)."""
+from __future__ import annotations
+
+import http.client
+import json
+import socket
+import sys
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "server"))
+import gliss_server  # noqa: E402
+
+UST = (
+    "[#SETTING]\nTempo=120\n"
+    "[#0]\nLyric=あ\nNoteNum=60\nLength=480\n"
+    "[#1]\nLyric=R\nNoteNum=0\nLength=240\n"
+    "[#TRACKEND]\n"
+)
+UST_JA = (
+    "[#SETTING]\nTempo=120\n"
+    "[#0]\nLyric=あ\nNoteNum=60\nLength=480\n"
+    "[#1]\nLyric=い\nNoteNum=62\nLength=480\n"
+    "[#2]\nLyric=う\nNoteNum=64\nLength=480\n"
+    "[#TRACKEND]\n"
+)
+PAYLOAD = {
+    "version": 1,
+    "lang": "auto",
+    "preset": "balanced",
+    "steps": 16,
+    "seed": 42,
+    "tension": None,
+    "cfg": None,
+    "regularize": "10ms_clean",
+    "ust": UST,
+}
+
+
+def _stub_infer(base_doc, **kwargs):
+    contour = [0.0] * 64
+    contour[20] = 3.5
+    return {
+        "notes": [
+            {"dur_ms": 1000, "length_ticks": 480, "pitch_contour_64": contour},
+            {"dur_ms": 500, "length_ticks": 240, "pitch_contour_64": None},
+        ]
+    }
+
+
+class GlissServerTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._orig_infer = gliss_server.infer_pbir
+        cls._orig_model = gliss_server._model
+        gliss_server.infer_pbir = _stub_infer
+        gliss_server._model = None
+        cls.httpd = gliss_server.ThreadingHTTPServer(("127.0.0.1", 0), gliss_server.GlissHandler)
+        cls.host, cls.port = cls.httpd.server_address[:2]
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        gliss_server.infer_pbir = cls._orig_infer
+        gliss_server._model = cls._orig_model
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls.thread.join(timeout=2)
+
+    def request(self, method, path, payload=None, raw=None):
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=5)
+        body = raw if raw is not None else (json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None)
+        headers = {"Content-Type": "application/json"} if body is not None else {}
+        conn.request(method, path, body=body, headers=headers)
+        resp = conn.getresponse()
+        data = resp.read().decode("utf-8")
+        conn.close()
+        return resp.status, json.loads(data)
+
+    def test_health(self):
+        status, body = self.request("GET", "/health")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"status": "ok", "version": 1})
+
+    def test_directml_missing_module(self):
+        with mock.patch.dict(sys.modules, {"torch_directml": None}):
+            with self.assertRaisesRegex(RuntimeError, "torch-directml==0.2.5.dev240914"):
+                gliss_server.resolve_device("directml")
+
+    def test_directml_device(self):
+        fake_directml = mock.Mock()
+        fake_directml.device.return_value = "fake-directml-device"
+        with mock.patch.dict(sys.modules, {"torch_directml": fake_directml}):
+            self.assertEqual(gliss_server.resolve_device("directml"), "fake-directml-device")
+        fake_directml.device.assert_called_once_with()
+
+    def test_infer_one_to_one(self):
+        status, body = self.request(
+            "POST",
+            "/infer",
+            {
+                "version": 1,
+                "lang": "auto",
+                "preset": "balanced",
+                "steps": 16,
+                "seed": 42,
+                "tension": None,
+                "cfg": None,
+                "regularize": "10ms_clean",
+                "ust": UST,
+            },
+        )
+        self.assertEqual(status, 200, body)
+        self.assertEqual(len(body["notes"]), 2)
+        self.assertEqual([n["index"] for n in body["notes"]], [0, 1])
+        self.assertEqual(len(body["notes"][0]["pitch_contour_64"]), 64)
+        self.assertEqual(body["notes"][0]["pitch_contour_64"][20], 3.5)
+        self.assertEqual(len(body["notes"][0]["grid_tau_ms"]), 64)
+        self.assertLess(body["notes"][0]["grid_tau_ms"][0], 0.0)
+        self.assertIsNone(body["notes"][1]["pitch_contour_64"])
+        self.assertIsNone(body["notes"][1]["grid_tau_ms"])
+        self.assertEqual(body["notes"][1]["length_ticks"], 240)
+
+    def test_auto_detects_ja_and_returns_preset(self):
+        status, body = self.request("POST", "/infer", dict(PAYLOAD, ust=UST_JA, preset=""))
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["lang"], "ja")
+        self.assertEqual(body["preset"], "ratio2")
+        status, body = self.request("POST", "/infer", dict(PAYLOAD, ust=UST_JA, preset="ratio3"))
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["preset"], "ratio3")
+
+    def test_server_busy(self):
+        started = threading.Event()
+        release = threading.Event()
+        original = gliss_server.infer_pbir
+
+        def delayed(base_doc, **kwargs):
+            started.set()
+            release.wait(timeout=2)
+            return _stub_infer(base_doc, **kwargs)
+
+        gliss_server.infer_pbir = delayed
+        outcome = {}
+
+        def first():
+            outcome["result"] = self.request("POST", "/infer", dict(PAYLOAD))
+
+        worker = threading.Thread(target=first)
+        try:
+            worker.start()
+            self.assertTrue(started.wait(timeout=2))
+            status, body = self.request("POST", "/infer", dict(PAYLOAD))
+            self.assertEqual(status, 409)
+            self.assertEqual(body["error"]["code"], "server_busy")
+        finally:
+            release.set()
+            worker.join(timeout=3)
+            gliss_server.infer_pbir = original
+        self.assertEqual(outcome["result"][0], 200)
+
+    def test_preset_invalid_for_detected_language(self):
+        status, body = self.request("POST", "/infer", dict(PAYLOAD, ust=UST_JA, preset="balanced"))
+        self.assertEqual(status, 400)
+        self.assertEqual(body["error"]["code"], "bad_request")
+        self.assertIn("balanced", body["error"]["message"])
+        self.assertIn("ja", body["error"]["message"])
+
+    def test_invalid_steps(self):
+        status, body = self.request("POST", "/infer", {"ust": UST, "steps": 2})
+        self.assertEqual(status, 400)
+        self.assertEqual(body["error"]["code"], "bad_request")
+
+    def test_bad_json_and_wrong_path(self):
+        status, body = self.request("POST", "/infer", raw=b"{not json")
+        self.assertEqual(status, 400)
+        self.assertEqual(body["error"]["code"], "bad_request")
+        status, body = self.request("GET", "/nope")
+        self.assertEqual(status, 404)
+        self.assertEqual(body["error"]["code"], "not_found")
+
+    def test_wrong_post_path_returns_only_404_and_closes(self):
+        body = b'{"not":"a request"}'
+        headers = (
+            "POST /nope HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "Content-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Connection: keep-alive\r\n\r\n"
+        ).encode("ascii")
+        with socket.create_connection((self.host, self.port), timeout=5) as sock:
+            sock.settimeout(5)
+            sock.sendall(headers + body)
+            response = http.client.HTTPResponse(sock, method="POST")
+            response.begin()
+            self.assertEqual(response.status, 404)
+            payload = json.loads(response.read().decode("utf-8"))
+            self.assertEqual(payload["error"]["code"], "not_found")
+            response.close()
+            self.assertEqual(sock.recv(1), b"")
+
+
+if __name__ == "__main__":
+    unittest.main()
