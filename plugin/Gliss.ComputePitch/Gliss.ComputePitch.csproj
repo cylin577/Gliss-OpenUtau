@@ -8,6 +8,7 @@
     <OpenUtauCorePath Condition="'$(OpenUtauCorePath)' == ''">$(MSBuildProjectDirectory)/refs/OpenUtau.Core.dll</OpenUtauCorePath>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="Gliss.ComputePitch.SelfTest" />
     <Reference Include="OpenUtau.Core">
       <HintPath>$(OpenUtauCorePath)</HintPath>
       <Private>false</Private>

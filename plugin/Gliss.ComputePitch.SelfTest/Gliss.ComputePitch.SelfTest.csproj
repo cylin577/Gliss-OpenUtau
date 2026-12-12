@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <OpenUtauCorePath Condition="'$(OpenUtauCorePath)' == ''">$(MSBuildProjectDirectory)/../Gliss.ComputePitch/refs/OpenUtau.Core.dll</OpenUtauCorePath>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Gliss.ComputePitch/Gliss.ComputePitch.csproj" />
+    <Reference Include="OpenUtau.Core">
+      <HintPath>$(OpenUtauCorePath)</HintPath>
+      <Private>true</Private>
+    </Reference>
+  </ItemGroup>
+  <Target Name="RequireOpenUtauCore" BeforeTargets="ResolveReferences">
+    <Error Condition="!Exists('$(OpenUtauCorePath)')" Text="OpenUtau.Core.dll was not found at '$(OpenUtauCorePath)'. Pass /p:OpenUtauCorePath=/absolute/path/to/OpenUtau.Core.dll." />
+  </Target>
+</Project>

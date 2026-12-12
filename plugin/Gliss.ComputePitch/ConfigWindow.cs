@@ -233,11 +233,17 @@ internal sealed class ConfigWindow : Window {
                 statusText.Text = "Cancelled.";
                 return;
             }
+            for (int i = 0; i < runs.Count; i++) {
+                ComputePitchEdit.ValidateResponse(runs[i], responses[i]);
+            }
             docManager.StartUndoGroup("gliss.compute_pitch");
             try {
                 for (int i = 0; i < runs.Count; i++) {
                     ComputePitchEdit.ApplyContours(project, part, runs[i], responses[i], docManager);
                 }
+            } catch {
+                docManager.RollBackUndoGroup();
+                throw;
             } finally {
                 docManager.EndUndoGroup();
             }
