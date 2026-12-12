@@ -97,7 +97,7 @@ jobs:
         run: uv pip install --python .venv -r requirements.txt torch==2.15.0 --torch-backend=cpu pyinstaller==6.22.3 pyinstaller-hooks-contrib==2026.11
       - name: Install Windows ARM64 CPU dependencies
         if: matrix.target == 'windows-arm64'
-        run: uv pip install --python .venv --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple -r requirements.txt torch==2.15.0 pyinstaller==6.22.3 pyinstaller-hooks-contrib==2026.11
+        run: uv pip install --python .venv --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple -r requirements.txt torch==2.15.0+cpu pyinstaller==6.22.3 pyinstaller-hooks-contrib==2026.11
       - name: Install DirectML dependencies in one resolver transaction
         if: matrix.backend == 'directml'
         run: uv pip install --python .venv -r requirements.txt torch==2.4.1 torchvision==0.19.1 torch-directml==0.2.5.dev240914 'numpy<2' pyinstaller==6.22.3 pyinstaller-hooks-contrib==2026.11

@@ -12,7 +12,7 @@ if directml_spec is not None:
     hiddenimports.append("torch_directml")
     directml_dir = Path(directml_spec.origin).resolve().parent
     directml_dlls = list(directml_dir.glob("DirectML.dll"))
-    native_modules = list(directml_dir.glob("torch_directml_native.*.pyd"))
+    native_modules = list(directml_dir.parent.glob("torch_directml_native.*.pyd"))
     assert directml_dlls, "torch_directml/DirectML.dll was not found; refusing an incomplete DirectML build"
     assert native_modules, "torch_directml_native.*.pyd was not found; refusing an incomplete DirectML build"
     binaries.extend((str(path), "torch_directml") for path in directml_dlls)
