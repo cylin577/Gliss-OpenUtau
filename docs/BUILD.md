@@ -93,11 +93,11 @@ CUDA packages are intentionally not published as binaries:
 ```bash
 uv venv --python 3.12 .venv
 source .venv/bin/activate        # Windows PowerShell: .venv\Scripts\Activate.ps1
-uv pip install -r requirements.txt --torch-backend=cu132
+uv pip install -r requirements.txt --torch-backend=cu128
 python server/gliss_server.py --ckpt gliss_v0.1.0_alpha1_v53.pt --device cuda
 ```
 
-The uv backend option is a preview feature and cu132 needs a compatible driver. Backend-specific pins belong in the install command or CI matrix, not in the cross-platform requirements file.
+The uv backend option is a preview feature, and accepted values depend on the uv version: `cu128` works on current and older builds, while newer uv releases also accept `cu129`, `cu130` and `cu132`. Upgrade with `uv self update` or check `uv pip install --help` if `cu128` is rejected, and pick the newest backend your driver supports. Backend-specific pins belong in the install command or CI matrix, not in the cross-platform requirements file.
 
 ## Frozen CPU smoke test
 

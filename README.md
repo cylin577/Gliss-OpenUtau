@@ -62,11 +62,11 @@ git clone https://github.com/cylin577/Gliss-OpenUtau.git
 cd Gliss-OpenUtau
 uv venv --python 3.12 .venv
 source .venv/bin/activate        # Windows PowerShell: .venv\Scripts\Activate.ps1
-uv pip install -r requirements.txt --torch-backend=cu132
+uv pip install -r requirements.txt --torch-backend=cu128
 python server/gliss_server.py --ckpt gliss_v0.1.0_alpha1_v53.pt --device cuda
 ```
 
-`--torch-backend` is a **uv pip preview option**. `cu132` requires a driver that supports CUDA 13.2. The server fails fast if explicit `--device cuda` is requested but CUDA is unavailable. `auto` selects CUDA when available and otherwise CPU.
+`--torch-backend` is a **uv pip preview option**, and the accepted values depend on your uv version. `cu128` (CUDA 12.8) works on current and older uv builds; newer uv releases also accept newer backends such as `cu129`, `cu130` and `cu132`. Run `uv pip install --help` and check the listed values if `cu128` is rejected, or upgrade uv with `uv self update`. Pick the newest backend your NVIDIA driver supports. The server fails fast if explicit `--device cuda` is requested but CUDA is unavailable. `auto` selects CUDA when available and otherwise CPU.
 
 ## Experimental DirectML
 
