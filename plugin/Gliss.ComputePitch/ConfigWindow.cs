@@ -360,9 +360,7 @@ internal sealed class ConfigWindow : Window {
         } catch (Exception ex) {
             statusText.Text = $"Benchmark failed: {ex.Message}";
         } finally {
-            runButton.IsEnabled = true;
-            benchmarkButton.IsEnabled = true;
-            tuneButton.IsEnabled = true;
+            SetButtons(true, true, true);
         }
     }
 
@@ -380,7 +378,7 @@ internal sealed class ConfigWindow : Window {
             string url = serverBox.Text?.Trim() ?? "";
             if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
                 (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)) {
-                statusText.Text = "Enter a valid server URL before tuning.";
+                SetStatus("Enter a valid server URL before tuning.");
                 return;
             }
 
@@ -401,7 +399,7 @@ internal sealed class ConfigWindow : Window {
             int bestWorkers = 1;
             int noImprovementStreak = 0;
 
-            statusText.Text = "Auto-tuning workers…";
+            SetStatus("Auto-tuning workers…");
 
             for (int workers = 1; workers <= maxWorkers; workers++) {
                 // Set server workers
@@ -409,7 +407,7 @@ internal sealed class ConfigWindow : Window {
                     $"{{\"workers\":{workers}}}", Encoding.UTF8, "application/json");
                 using var setResp = await Client.PostAsync(new Uri(uri, "/workers"), setContent, cts.Token);
                 if (!setResp.IsSuccessStatusCode) {
-                    statusText.Text = $"Server rejected workers={workers}";
+                    SetStatus($"Server rejected workers={workers}");
                     break;
                 }
 
@@ -428,7 +426,7 @@ internal sealed class ConfigWindow : Window {
                 var notesPerSec = (double)chunkNotes / sw.Elapsed.TotalSeconds;
 
                 results.Add((workers, sw.ElapsedMilliseconds, chunkNotes, notesPerSec));
-                statusText.Text = $"Tuning: {workers} workers = {notesPerSec:F1} notes/sec";
+                SetStatus($"Tuning: {workers} workers = {notesPerSec:F1} notes/sec");
 
                 if (notesPerSec > bestNotesPerSec * improvementThreshold) {
                     bestNotesPerSec = notesPerSec;
@@ -445,7 +443,7 @@ internal sealed class ConfigWindow : Window {
                 $"{{\"workers\":{bestWorkers}}}", Encoding.UTF8, "application/json");
             using var applyResp = await Client.PostAsync(new Uri(uri, "/workers"), applyContent, cts.Token);
             if (!applyResp.IsSuccessStatusCode) {
-                statusText.Text = $"Failed to apply {bestWorkers} workers";
+                SetStatus($"Failed to apply {bestWorkers} workers");
                 return;
             }
 
@@ -453,19 +451,31 @@ internal sealed class ConfigWindow : Window {
             settings.Save();
 
             var bestResult = results.FirstOrDefault(r => r.workers == bestWorkers);
-            statusText.Text = $"Auto-tune complete: {bestWorkers} workers " +
-                $"({bestResult.notesPerSec:F1} notes/sec, {bestResult.ms}ms for {bestResult.notes} notes)";
+            SetStatus($"Auto-tune complete: {bestWorkers} workers " +
+                $"({bestResult.notesPerSec:F1} notes/sec, {bestResult.ms}ms for {bestResult.notes} notes)");
         } catch (HttpRequestException) {
-            statusText.Text = "Cannot reach Gliss server for tuning.";
+            SetStatus("Cannot reach Gliss server for tuning.");
         } catch (OperationCanceledException) {
-            statusText.Text = "Tuning cancelled.";
+            SetStatus("Tuning cancelled.");
         } catch (Exception ex) {
-            statusText.Text = $"Auto-tune failed: {ex.Message}";
+            SetStatus($"Auto-tune failed: {ex.Message}");
         } finally {
-            runButton.IsEnabled = true;
-            benchmarkButton.IsEnabled = true;
-            tuneButton.IsEnabled = true;
+            SetButtons(true, true, true);
         }
+    }
+
+    /// <summary>Marshal a status text update to the UI thread.</summary>
+    private void SetStatus(string text) {
+        Dispatcher.UIThread.Post(() => statusText.Text = text);
+    }
+
+    /// <summary>Marshal button enable/disable updates to the UI thread.</summary>
+    private void SetButtons(bool run, bool benchmark, bool tune) {
+        Dispatcher.UIThread.Post(() => {
+            runButton.IsEnabled = run;
+            benchmarkButton.IsEnabled = benchmark;
+            tuneButton.IsEnabled = tune;
+        });
     }
 
     /// <summary>Splits notes into contiguous chunks for concurrent load testing.</summary>
