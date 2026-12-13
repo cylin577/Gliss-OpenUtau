@@ -324,13 +324,9 @@ internal sealed class ConfigWindow : Window {
             int? workers = await FetchWorkerCount(new Uri(uri, "/health"));
             int concurrent = workers ?? 1;
 
-            // Benchmark with the user's actual selected notes (capped for speed).
+            // Benchmark with the user's actual selected notes (whole track).
             var benchNotes = notes;
             var benchNoteCount = benchNotes.Count;
-            if (benchNoteCount > 16) {
-                benchNotes = benchNotes.Take(16).ToList();
-                benchNoteCount = 16;
-            }
 
             string ust = ComputePitchEdit.BuildUst(project, part, benchNotes);
             var request = ComputePitchEdit.BuildRequest(settings, ust);
@@ -391,14 +387,14 @@ internal sealed class ConfigWindow : Window {
             settings.Lang = LangValues[langBox.SelectedIndex];
             settings.Preset = SelectedPreset;
 
-            // Split notes into contiguous chunks for concurrent load testing.
-            var chunkCount = Math.Min(notes.Count, 8);
-            var chunks = SplitNotesIntoChunks(notes, chunkCount);
-            var totalNotes = notes.Count;
-
-            const int maxWorkers = 8;
+            const int maxWorkers = 24;
             const double improvementThreshold = 1.05; // need >=5% improvement to continue
             const int maxNoImprovement = 2;
+
+            // Use all selected notes, split into chunks for concurrent load testing.
+            var chunkCount = Math.Min(notes.Count, maxWorkers);
+            var chunks = SplitNotesIntoChunks(notes, chunkCount);
+            var totalNotes = notes.Count;
 
             var results = new List<(int workers, long ms, int notes, double notesPerSec)>();
             double bestNotesPerSec = 0;
