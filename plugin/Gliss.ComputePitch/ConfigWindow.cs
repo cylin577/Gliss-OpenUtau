@@ -163,7 +163,7 @@ internal sealed class ConfigWindow : Window {
         var settingsPath = Path.Combine(PathManager.Inst.PluginsPath, "Gliss.ComputePitch", "settings.json");
         if (!File.Exists(settingsPath)) {
             _ = Task.Run(async () => {
-                await TuneWorkersFlow();
+                await AutoTuneWorkers();
                 // After tuning, open the main config window (this window is already shown).
                 Dispatcher.UIThread.Post(() => {
                     statusText.Text = "Tuning complete. Adjust settings above, then hit Run.";
@@ -345,7 +345,9 @@ internal sealed class ConfigWindow : Window {
                 ? " For faster rendering, select more notes together or restart the server with --workers N."
                 : " Increase --workers for more parallel batches (each worker costs ~1 checkpoint of RAM/VRAM).";
 
-            string benchSuffix = totalNoteCountHint(benchNoteCount, notes.Count);
+            var benchSuffix = benchNoteCount < notes.Count
+                ? $"{benchNoteCount} of {notes.Count} notes (capped for speed)"
+                : $"{notes.Count} notes";
             statusText.Text = $"Latency: {sw.ElapsedMilliseconds}ms ({benchSuffix}). {concurrencyHint}{perfHint}";
         } catch (HttpRequestException) {
             statusText.Text = "Cannot reach Gliss server. Start: python server/gliss_server.py --ckpt <path> --device cpu";
@@ -369,11 +371,12 @@ internal sealed class ConfigWindow : Window {
     }
 
     private async void OnTuneWorkers(object? sender, RoutedEventArgs e) {
-        await TuneWorkersFlow();
+        await AutoTuneWorkers();
     }
 
-    /// <summary>First-run / on-demand tuning flow: benchmark, then let the user pick worker count.</summary>
-    private async Task TuneWorkersFlow() {
+    /// <summary>Auto-tune concurrent workers: sweep +1 each turn, benchmark with multiple
+    /// concurrent phrases, pick the fastest, tune back down when speed plateaus.</summary>
+    private async Task AutoTuneWorkers() {
         runButton.IsEnabled = false;
         benchmarkButton.IsEnabled = false;
         tuneButton.IsEnabled = false;
@@ -385,38 +388,83 @@ internal sealed class ConfigWindow : Window {
                 return;
             }
 
-            // Step 1: read current worker count.
-            int? currentWorkers = await FetchWorkerCount(new Uri(uri, "/workers"));
-            if (currentWorkers == null) {
-                statusText.Text = "Could not read worker count from server.";
-                return;
-            }
-
-            // Step 2: benchmark with the user's actual selected notes (capped for speed).
             settings.Lang = LangValues[langBox.SelectedIndex];
             settings.Preset = SelectedPreset;
 
-            var benchNotes = notes;
-            var benchNoteCount = benchNotes.Count;
-            if (benchNoteCount > 16) {
-                benchNotes = benchNotes.Take(16).ToList();
-                benchNoteCount = 16;
+            // Split notes into contiguous chunks for concurrent load testing.
+            var chunkCount = Math.Min(notes.Count, 8);
+            var chunks = SplitNotesIntoChunks(notes, chunkCount);
+            var totalNotes = notes.Count;
+
+            const int maxWorkers = 8;
+            const double improvementThreshold = 1.05; // need >=5% improvement to continue
+            const int maxNoImprovement = 2;
+
+            var results = new List<(int workers, long ms, int notes, double notesPerSec)>();
+            double bestNotesPerSec = 0;
+            int bestWorkers = 1;
+            int noImprovementStreak = 0;
+
+            statusText.Text = "Auto-tuning workers…";
+
+            for (int workers = 1; workers <= maxWorkers; workers++) {
+                // Set server workers
+                using var setContent = new StringContent(
+                    $"{{\"workers\":{workers}}}", Encoding.UTF8, "application/json");
+                using var setResp = await Client.PostAsync(new Uri(uri, "/workers"), setContent, cts.Token);
+                if (!setResp.IsSuccessStatusCode) {
+                    statusText.Text = $"Server rejected workers={workers}";
+                    break;
+                }
+
+                // Benchmark with concurrent requests (one per worker to saturate)
+                var sw = Stopwatch.StartNew();
+                var tasks = new List<Task>();
+                foreach (var chunk in chunks) {
+                    string ust = ComputePitchEdit.BuildUst(project, part, chunk);
+                    var request = ComputePitchEdit.BuildRequest(settings, ust);
+                    tasks.Add(PostAsync(new Uri(uri, "/infer"), request, cts.Token));
+                }
+                await Task.WhenAll(tasks);
+                sw.Stop();
+
+                var chunkNotes = chunks.Sum(c => c.Count);
+                var notesPerSec = (double)chunkNotes / sw.Elapsed.TotalSeconds;
+
+                results.Add((workers, sw.ElapsedMilliseconds, chunkNotes, notesPerSec));
+                statusText.Text = $"Tuning: {workers} workers = {notesPerSec:F1} notes/sec";
+
+                if (notesPerSec > bestNotesPerSec * improvementThreshold) {
+                    bestNotesPerSec = notesPerSec;
+                    bestWorkers = workers;
+                    noImprovementStreak = 0;
+                } else {
+                    noImprovementStreak++;
+                    if (noImprovementStreak >= maxNoImprovement) break;
+                }
             }
 
-            string ust = ComputePitchEdit.BuildUst(project, part, benchNotes);
-            var request = ComputePitchEdit.BuildRequest(settings, ust);
-            var sw = Stopwatch.StartNew();
-            await PostAsync(new Uri(uri, "/infer"), request, cts.Token);
-            sw.Stop();
+            // Apply the best worker count to the server
+            using var applyContent = new StringContent(
+                $"{{\"workers\":{bestWorkers}}}", Encoding.UTF8, "application/json");
+            using var applyResp = await Client.PostAsync(new Uri(uri, "/workers"), applyContent, cts.Token);
+            if (!applyResp.IsSuccessStatusCode) {
+                statusText.Text = $"Failed to apply {bestWorkers} workers";
+                return;
+            }
 
-            // Step 3: show tuning dialog.
-            await ShowTuningDialog(currentWorkers.Value, sw.ElapsedMilliseconds, uri, benchNoteCount, notes.Count);
+            settings.Workers = bestWorkers;
+            settings.Save();
+
+            var bestResult = results.FirstOrDefault(r => r.workers == bestWorkers);
+            statusText.Text = $"Auto-tune complete: {bestWorkers} workers " +
+                $"({bestResult.notesPerSec:F1} notes/sec, {bestResult.ms}ms for {bestResult.notes} notes)";
         } catch (HttpRequestException) {
             statusText.Text = "Cannot reach Gliss server for tuning.";
         } catch (OperationCanceledException) {
             statusText.Text = "Tuning cancelled.";
         } catch (Exception ex) {
-            statusText.Text = $"Tuning failed: {ex.Message}";
+            statusText.Text = $"Auto-tune failed: {ex.Message}";
         } finally {
             runButton.IsEnabled = true;
             benchmarkButton.IsEnabled = true;
@@ -424,90 +472,14 @@ internal sealed class ConfigWindow : Window {
         }
     }
 
-    /// <summary>Modal dialog: show benchmark result and let user pick target worker count.</summary>
-    private async Task ShowTuningDialog(int currentWorkers, long latencyMs, Uri serverUri, int benchNoteCount, int totalNoteCount) {
-        var dialog = new Window {
-            Title = "Tune Concurrent Workers",
-            Width = 460,
-            SizeToContent = SizeToContent.Height,
-            CanResize = false,
-        };
-        var panel = new StackPanel { Margin = new Thickness(20), Spacing = 12 };
-        panel.Children.Add(new TextBlock {
-            Text = "Gliss Concurrent Worker Tuning",
-            FontWeight = FontWeight.Bold,
-            FontSize = 16,
-        });
-        panel.Children.Add(new TextBlock {
-            Text = benchNoteCount < totalNoteCount
-                ? $"Benchmark ({benchNoteCount} of {totalNoteCount} selected notes): {latencyMs}ms\n" +
-                  $"Current server workers: {currentWorkers}\n" +
-                  $"Each worker loads one full checkpoint (~124 MB RAM/VRAM)."
-                : $"Benchmark ({totalNoteCount} selected notes): {latencyMs}ms\n" +
-                  $"Current server workers: {currentWorkers}\n" +
-                  $"Each worker loads one full checkpoint (~124 MB RAM/VRAM).",
-            TextWrapping = TextWrapping.Wrap,
-        });
-        var workersBox = new TextBox { Text = currentWorkers.ToString(), Width = 120 };
-        panel.Children.Add(new StackPanel {
-            Orientation = Orientation.Horizontal,
-            Spacing = 8,
-            Children = {
-                new TextBlock { Text = "Target concurrent workers:", VerticalAlignment = VerticalAlignment.Center },
-                workersBox,
-            },
-        });
-        var hint = new TextBlock {
-            Text = "Start with 1. Increase if your GPU/CPU has headroom; each worker costs ~1 checkpoint of memory.",
-            FontSize = 11,
-            Foreground = Brushes.Gray,
-            TextWrapping = TextWrapping.Wrap,
-        };
-        panel.Children.Add(hint);
-        var status = new TextBlock { Text = "", Foreground = Brushes.OrangeRed, TextWrapping = TextWrapping.Wrap };
-        panel.Children.Add(status);
-        var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, HorizontalAlignment = HorizontalAlignment.Right };
-        var cancelBtn = new Button { Content = "Cancel", Width = 80 };
-        var applyBtn = new Button { Content = "Apply", Width = 80 };
-        buttons.Children.Add(cancelBtn);
-        buttons.Children.Add(applyBtn);
-        panel.Children.Add(buttons);
-        dialog.Content = panel;
-
-        cancelBtn.Click += (_, _) => dialog.Close();
-        applyBtn.Click += async (_, _) => {
-            if (!int.TryParse(workersBox.Text, out var target) || target < 1) {
-                status.Text = "Enter a valid integer >= 1.";
-                return;
-            }
-            try {
-                using var content = new StringContent(
-                    $"{{\"workers\":{target}}}", Encoding.UTF8, "application/json");
-                using var resp = await Client.PostAsync(new Uri(serverUri, "/workers"), content, cts.Token);
-                if (!resp.IsSuccessStatusCode) {
-                    status.Text = $"Server rejected tuning: HTTP {(int)resp.StatusCode}.";
-                    return;
-                }
-                settings.Workers = target;
-                settings.Save();
-                status.Foreground = Brushes.Green;
-                status.Text = $"Worker pool set to {target}. Close this window and hit Run.";
-                // Auto-close after a moment
-                _ = Task.Delay(1500).ContinueWith(_ => {
-                    Avalonia.Threading.Dispatcher.UIThread.Post(() => dialog.Close());
-                });
-            } catch (Exception ex) {
-                status.Text = $"Tuning failed: {ex.Message}";
-            }
-        };
-        await dialog.ShowDialog(this);
-    }
-
-    /// <summary>Human-readable benchmark note count suffix.</summary>
-    private static string totalNoteCountHint(int benchNoteCount, int totalNoteCount) {
-        return benchNoteCount < totalNoteCount
-            ? $"{benchNoteCount} of {totalNoteCount} notes (capped for speed)"
-            : $"{totalNoteCount} notes";
+    /// <summary>Splits notes into contiguous chunks for concurrent load testing.</summary>
+    private static List<List<UNote>> SplitNotesIntoChunks(List<UNote> notes, int chunkCount) {
+        var chunks = new List<List<UNote>>();
+        var notesPerChunk = Math.Max(1, (notes.Count + chunkCount - 1) / chunkCount);
+        for (int i = 0; i < notes.Count; i += notesPerChunk) {
+            chunks.Add(notes.Skip(i).Take(notesPerChunk).ToList());
+        }
+        return chunks;
     }
 
     /// <summary>Queries GET /health and returns the server's worker count, or null on failure.</summary>
@@ -520,7 +492,7 @@ internal sealed class ConfigWindow : Window {
                 return w.GetInt32();
             }
         } catch {
-            // Ignore; benchmark still runs without knowing worker count.
+            // Ignore; tuning will start at workers=1 regardless.
         }
         return null;
     }
