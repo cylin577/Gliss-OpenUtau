@@ -68,15 +68,22 @@ class GlissServerTest(unittest.TestCase):
     def setUpClass(cls):
         cls._orig_infer = gliss_server.infer_pbir
         cls._orig_model = gliss_server._model
+        cls._orig_device = gliss_server._device
+        cls._orig_ckpt_path = gliss_server._ckpt_path
         cls._orig_workers = gliss_server.WORKERS
         cls._orig_models = gliss_server.MODELS
+        cls._orig_active = gliss_server._ACTIVE
         cls._orig_sem = gliss_server._sem
         cls._orig_model_idx = gliss_server._model_idx
         gliss_server.infer_pbir = _stub_infer
         gliss_server._model = None
+        gliss_server._device = None
+        gliss_server._ckpt_path = None
         gliss_server.WORKERS = 1
         gliss_server.MODELS = [None]
+        gliss_server._ACTIVE = {0}
         gliss_server._sem = threading.Semaphore(1)
+        gliss_server._lock = threading.Lock()
         gliss_server._model_idx = 0
         cls.httpd = gliss_server.ThreadingHTTPServer(("127.0.0.1", 0), gliss_server.GlissHandler)
         cls.host, cls.port = cls.httpd.server_address[:2]
@@ -87,8 +94,11 @@ class GlissServerTest(unittest.TestCase):
     def tearDownClass(cls):
         gliss_server.infer_pbir = cls._orig_infer
         gliss_server._model = cls._orig_model
+        gliss_server._device = cls._orig_device
+        gliss_server._ckpt_path = cls._orig_ckpt_path
         gliss_server.WORKERS = cls._orig_workers
         gliss_server.MODELS = cls._orig_models
+        gliss_server._ACTIVE = cls._orig_active
         gliss_server._sem = cls._orig_sem
         gliss_server._model_idx = cls._orig_model_idx
         cls.httpd.shutdown()
@@ -234,18 +244,24 @@ class GlissServerWorkersTest(unittest.TestCase):
         cls._saved = {
             "infer_pbir": gliss_server.infer_pbir,
             "_model": gliss_server._model,
+            "_device": gliss_server._device,
+            "_ckpt_path": gliss_server._ckpt_path,
             "WORKERS": gliss_server.WORKERS,
             "MODELS": gliss_server.MODELS,
+            "_ACTIVE": gliss_server._ACTIVE,
             "_sem": gliss_server._sem,
             "_lock": gliss_server._lock,
             "_model_idx": gliss_server._model_idx,
         }
         gliss_server.WORKERS = 2
         gliss_server.MODELS = [None, None]
+        gliss_server._ACTIVE = {0, 1}
         gliss_server._sem = threading.Semaphore(2)
         gliss_server._lock = threading.Lock()
         gliss_server._model_idx = 0
         gliss_server._model = None
+        gliss_server._device = "cpu"
+        gliss_server._ckpt_path = Path("/fake/checkpoint.pt")
         gliss_server.infer_pbir = _slow_stub_infer
         cls.httpd = gliss_server.ThreadingHTTPServer(("127.0.0.1", 0), gliss_server.GlissHandler)
         cls.host, cls.port = cls.httpd.server_address[:2]
@@ -257,8 +273,11 @@ class GlissServerWorkersTest(unittest.TestCase):
         saved = cls._saved
         gliss_server.infer_pbir = saved["infer_pbir"]
         gliss_server._model = saved["_model"]
+        gliss_server._device = saved["_device"]
+        gliss_server._ckpt_path = saved["_ckpt_path"]
         gliss_server.WORKERS = saved["WORKERS"]
         gliss_server.MODELS = saved["MODELS"]
+        gliss_server._ACTIVE = saved["_ACTIVE"]
         gliss_server._sem = saved["_sem"]
         gliss_server._lock = saved["_lock"]
         gliss_server._model_idx = saved["_model_idx"]
@@ -338,6 +357,36 @@ class GlissServerWorkersTest(unittest.TestCase):
             gliss_server._sem = saved["_sem"]
             gliss_server.infer_pbir = saved["infer_pbir"]
         self.assertEqual(outcome["result"][0], 200)
+
+    def test_get_workers(self):
+        status, body = self.request("GET", "/workers")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["workers"], 2)
+
+    def test_post_workers_grow(self):
+        fake = object()
+        with mock.patch.object(gliss_server, "_load_worker", return_value=fake):
+            status, body = self.request("POST", "/workers", {"workers": 4})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["workers"], 4)
+        # Health should agree
+        status, body = self.request("GET", "/health")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["workers"], 4)
+
+    def test_post_workers_shrink(self):
+        status, body = self.request("POST", "/workers", {"workers": 1})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["workers"], 1)
+        status, body = self.request("GET", "/health")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["workers"], 1)
+
+    def test_post_workers_invalid(self):
+        for bad in ({"workers": 0}, {"workers": -1}, {"workers": "two"}, {"workers": 1.5}, {"workers": True}, {}):
+            status, body = self.request("POST", "/workers", bad)
+            self.assertEqual(status, 400, body)
+            self.assertEqual(body["error"]["code"], "bad_request")
 
 
 if __name__ == "__main__":

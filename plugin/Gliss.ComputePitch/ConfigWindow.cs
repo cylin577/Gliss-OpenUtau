@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
+using System.IO;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
@@ -13,6 +14,7 @@ using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Styling;
+using Avalonia.Threading;
 using OpenUtau.Core;
 using OpenUtau.Core.Ustx;
 
@@ -55,6 +57,7 @@ internal sealed class ConfigWindow : Window {
     private readonly TextBlock statusText;
     private readonly Button runButton;
     private readonly Button benchmarkButton;
+    private readonly Button tuneButton;
     private readonly CancellationTokenSource cts = new();
     private string[] presetValues = PresetValues;
 
@@ -113,6 +116,7 @@ internal sealed class ConfigWindow : Window {
         statusText = new TextBlock { Text = "", TextWrapping = TextWrapping.Wrap, Foreground = Brushes.OrangeRed };
         runButton = new Button { Content = "Run", Width = 100, HorizontalAlignment = HorizontalAlignment.Right };
         benchmarkButton = new Button { Content = "Benchmark", Width = 100, HorizontalAlignment = HorizontalAlignment.Right };
+        tuneButton = new Button { Content = "Tune Workers", Width = 110, HorizontalAlignment = HorizontalAlignment.Right };
         var cancelButton = new Button { Content = "Cancel", Width = 100, HorizontalAlignment = HorizontalAlignment.Right };
 
         tensionCheck.IsCheckedChanged += (_, _) => tensionNum.IsEnabled = tensionCheck.IsChecked == true;
@@ -121,6 +125,7 @@ internal sealed class ConfigWindow : Window {
         UpdatePresetOptions();
         runButton.Click += OnRun;
         benchmarkButton.Click += OnBenchmark;
+        tuneButton.Click += OnTuneWorkers;
         cancelButton.Click += OnCancel;
 
         var panel = new StackPanel { Margin = new Thickness(16), Spacing = 8 };
@@ -147,9 +152,23 @@ internal sealed class ConfigWindow : Window {
             HorizontalAlignment = HorizontalAlignment.Right };
         buttons.Children.Add(cancelButton);
         buttons.Children.Add(benchmarkButton);
+        buttons.Children.Add(tuneButton);
         buttons.Children.Add(runButton);
         panel.Children.Add(buttons);
         Content = panel;
+
+        // First-run tuning: if settings.json doesn't exist yet, prompt the user
+        // to benchmark and tune concurrent workers before opening the main window.
+        var settingsPath = Path.Combine(PathManager.Inst.PluginsPath, "Gliss.ComputePitch", "settings.json");
+        if (!File.Exists(settingsPath)) {
+            _ = Task.Run(async () => {
+                await TuneWorkersFlow();
+                // After tuning, open the main config window (this window is already shown).
+                Dispatcher.UIThread.Post(() => {
+                    statusText.Text = "Tuning complete. Adjust settings above, then hit Run.";
+                });
+            });
+        }
     }
 
     private static TextBlock Heading(string text) => new() {
@@ -336,7 +355,131 @@ internal sealed class ConfigWindow : Window {
         } finally {
             runButton.IsEnabled = true;
             benchmarkButton.IsEnabled = true;
+            tuneButton.IsEnabled = true;
         }
+    }
+
+    private async void OnTuneWorkers(object? sender, RoutedEventArgs e) {
+        await TuneWorkersFlow();
+    }
+
+    /// <summary>First-run / on-demand tuning flow: benchmark, then let the user pick worker count.</summary>
+    private async Task TuneWorkersFlow() {
+        runButton.IsEnabled = false;
+        benchmarkButton.IsEnabled = false;
+        tuneButton.IsEnabled = false;
+        try {
+            string url = serverBox.Text?.Trim() ?? "";
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
+                (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)) {
+                statusText.Text = "Enter a valid server URL before tuning.";
+                return;
+            }
+
+            // Step 1: read current worker count.
+            int? currentWorkers = await FetchWorkerCount(new Uri(uri, "/workers"));
+            if (currentWorkers == null) {
+                statusText.Text = "Could not read worker count from server.";
+                return;
+            }
+
+            // Step 2: benchmark with a single test note.
+            settings.Lang = LangValues[langBox.SelectedIndex];
+            settings.Preset = SelectedPreset;
+            string ust = "[#SETTING]\nTempo=120\n\n[#0]\nLyric=a\nNoteNum=60\nLength=480\n\n[#TRACKEND]\n";
+            var request = ComputePitchEdit.BuildRequest(settings, ust);
+            var sw = Stopwatch.StartNew();
+            await PostAsync(new Uri(uri, "/infer"), request, cts.Token);
+            sw.Stop();
+
+            // Step 3: show tuning dialog.
+            await ShowTuningDialog(currentWorkers.Value, sw.ElapsedMilliseconds, uri);
+        } catch (HttpRequestException) {
+            statusText.Text = "Cannot reach Gliss server for tuning.";
+        } catch (OperationCanceledException) {
+            statusText.Text = "Tuning cancelled.";
+        } catch (Exception ex) {
+            statusText.Text = $"Tuning failed: {ex.Message}";
+        } finally {
+            runButton.IsEnabled = true;
+            benchmarkButton.IsEnabled = true;
+            tuneButton.IsEnabled = true;
+        }
+    }
+
+    /// <summary>Modal dialog: show benchmark result and let user pick target worker count.</summary>
+    private async Task ShowTuningDialog(int currentWorkers, long latencyMs, Uri serverUri) {
+        var dialog = new Window {
+            Title = "Tune Concurrent Workers",
+            Width = 460,
+            SizeToContent = SizeToContent.Height,
+            CanResize = false,
+        };
+        var panel = new StackPanel { Margin = new Thickness(20), Spacing = 12 };
+        panel.Children.Add(new TextBlock {
+            Text = "Gliss Concurrent Worker Tuning",
+            FontWeight = FontWeight.Bold,
+            FontSize = 16,
+        });
+        panel.Children.Add(new TextBlock {
+            Text = $"Benchmark (1 note, 16 steps): {latencyMs}ms\n" +
+                   $"Current server workers: {currentWorkers}\n" +
+                   $"Each worker loads one full checkpoint (~124 MB RAM/VRAM).",
+            TextWrapping = TextWrapping.Wrap,
+        });
+        var workersBox = new TextBox { Text = currentWorkers.ToString(), Width = 120 };
+        panel.Children.Add(new StackPanel {
+            Orientation = Orientation.Horizontal,
+            Spacing = 8,
+            Children = {
+                new TextBlock { Text = "Target concurrent workers:", VerticalAlignment = VerticalAlignment.Center },
+                workersBox,
+            },
+        });
+        var hint = new TextBlock {
+            Text = "Start with 1. Increase if your GPU/CPU has headroom; each worker costs ~1 checkpoint of memory.",
+            FontSize = 11,
+            Foreground = Brushes.Gray,
+            TextWrapping = TextWrapping.Wrap,
+        };
+        panel.Children.Add(hint);
+        var status = new TextBlock { Text = "", Foreground = Brushes.OrangeRed, TextWrapping = TextWrapping.Wrap };
+        panel.Children.Add(status);
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, HorizontalAlignment = HorizontalAlignment.Right };
+        var cancelBtn = new Button { Content = "Cancel", Width = 80 };
+        var applyBtn = new Button { Content = "Apply", Width = 80 };
+        buttons.Children.Add(cancelBtn);
+        buttons.Children.Add(applyBtn);
+        panel.Children.Add(buttons);
+        dialog.Content = panel;
+
+        cancelBtn.Click += (_, _) => dialog.Close();
+        applyBtn.Click += async (_, _) => {
+            if (!int.TryParse(workersBox.Text, out var target) || target < 1) {
+                status.Text = "Enter a valid integer >= 1.";
+                return;
+            }
+            try {
+                using var content = new StringContent(
+                    $"{{\"workers\":{target}}}", Encoding.UTF8, "application/json");
+                using var resp = await Client.PostAsync(new Uri(serverUri, "/workers"), content, cts.Token);
+                if (!resp.IsSuccessStatusCode) {
+                    status.Text = $"Server rejected tuning: HTTP {(int)resp.StatusCode}.";
+                    return;
+                }
+                settings.Workers = target;
+                settings.Save();
+                status.Foreground = Brushes.Green;
+                status.Text = $"Worker pool set to {target}. Close this window and hit Run.";
+                // Auto-close after a moment
+                _ = Task.Delay(1500).ContinueWith(_ => {
+                    Avalonia.Threading.Dispatcher.UIThread.Post(() => dialog.Close());
+                });
+            } catch (Exception ex) {
+                status.Text = $"Tuning failed: {ex.Message}";
+            }
+        };
+        await dialog.ShowDialog(this);
     }
 
     /// <summary>Queries GET /health and returns the server's worker count, or null on failure.</summary>

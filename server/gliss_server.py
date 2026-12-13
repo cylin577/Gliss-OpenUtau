@@ -45,20 +45,63 @@ REGULARIZE_MODES = ("10ms_clean", "none")
 # MODELS / _sem / WORKERS themselves.
 _model = None
 _device: Optional[torch.device] = None
+_ckpt_path: Optional[Path] = None
 WORKERS = 1
-MODELS: list = []
+MODELS: list = []          # loaded model instances, index == worker slot
+_ACTIVE = set()            # worker slots currently in the round-robin
 _sem = threading.Semaphore(WORKERS)
 _lock = threading.Lock()
 _model_idx = 0
 
 
 def _pick_model():
-    """Round-robin pick of a loaded model instance (mutex protects the cursor)."""
+    """Round-robin pick of an active loaded model instance."""
     global _model_idx
     with _lock:
+        # Skip retired slots until we land on an active one.
+        attempts = 0
+        while _model_idx not in _ACTIVE and attempts < len(MODELS):
+            _model_idx = (_model_idx + 1) % len(MODELS)
+            attempts += 1
+        if not MODELS or _model_idx not in _ACTIVE:
+            raise RuntimeError("No active inference workers available")
         model = MODELS[_model_idx]
         _model_idx = (_model_idx + 1) % len(MODELS)
     return model
+
+
+def _load_worker(device: torch.device, ckpt_path: Path) -> Any:
+    """Load one model instance into the pool."""
+    model, meta = load_gliss_v5_checkpoint(ckpt_path, device=device, strict=True)
+    model.eval()
+    return model
+
+
+def _adjust_workers(target: int) -> int:
+    """Grow or shrink the active worker pool to `target`. Returns the new count."""
+    global WORKERS, _sem
+    if target < 1:
+        raise RequestError("bad_request", "workers must be >= 1")
+    if _ckpt_path is None or _device is None:
+        raise RequestError("server_error", "Server not fully initialized")
+    with _lock:
+        # Grow: load new models and activate them.
+        while len(_ACTIVE) < target:
+            model = _load_worker(_device, _ckpt_path)
+            slot = len(MODELS)
+            MODELS.append(model)
+            _ACTIVE.add(slot)
+            _sem.release()  # one more permit for the new worker
+        # Shrink: retire excess active slots (models stay loaded to avoid CUDA
+        # teardown races, they just leave the round-robin).
+        while len(_ACTIVE) > target:
+            retire = max(_ACTIVE)
+            _ACTIVE.discard(retire)
+        # NOTE: We cannot take semaphore permits back, so shrinking only
+        # prevents new work from being assigned to retired slots; in-flight
+        # calls may briefly exceed the new target until they release.
+        WORKERS = len(_ACTIVE)
+        return WORKERS
 
 
 class RequestError(Exception):
@@ -291,10 +334,54 @@ class GlissHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
         if self.path == "/health":
             self._send_json(200, {"status": "ok", "version": VERSION, "workers": WORKERS})
+        elif self.path == "/workers":
+            self._send_json(200, {"workers": WORKERS})
         else:
             self._error(404, "not_found", "Unknown path")
 
     def do_POST(self) -> None:  # noqa: N802
+        if self.path == "/workers":
+            try:
+                length = int(self.headers.get("Content-Length", ""))
+            except (TypeError, ValueError):
+                self.close_connection = True
+                self._error(400, "bad_request", "Missing or invalid Content-Length")
+                return
+            if length <= 0 or length > MAX_BODY:
+                self.close_connection = True
+                self._error(400, "bad_request", f"Body length must be in (0, {MAX_BODY}]")
+                return
+            old_timeout = self.connection.gettimeout()
+            try:
+                self.connection.settimeout(5.0)
+                try:
+                    raw_body = self.rfile.read(length)
+                except socket.timeout:
+                    self.close_connection = True
+                    self._error(400, "bad_request", "Timed out reading request body")
+                    return
+            finally:
+                self.connection.settimeout(old_timeout)
+            try:
+                payload = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._error(400, "bad_request", "Malformed JSON body")
+                return
+            workers = payload.get("workers")
+            if not isinstance(workers, int) or isinstance(workers, bool) or workers < 1:
+                self._error(400, "bad_request", "workers must be an integer >= 1")
+                return
+            try:
+                new_count = _adjust_workers(workers)
+            except RequestError as exc:
+                self._error(400, exc.code, exc.message)
+                return
+            except Exception as exc:  # model load failure etc.
+                traceback.print_exc(file=sys.stderr)
+                self._error(500, "infer_failed", str(exc))
+                return
+            self._send_json(200, {"workers": new_count, "message": f"Worker pool set to {new_count}"})
+            return
         if self.path != "/infer":
             self.close_connection = True
             self._error(404, "not_found", "Unknown path")
@@ -368,9 +455,11 @@ def main(argv: Optional[list[str]] = None) -> None:
         print("[Gliss] Missing dependency 'pypinyin'. Install with: pip install pypinyin", file=sys.stderr)
         sys.exit(2)
 
-    global _model, _device, WORKERS, MODELS, _sem, _model_idx
+    global _model, _device, _ckpt_path, WORKERS, MODELS, _ACTIVE, _sem, _model_idx
     _device = resolve_device(args.device)
+    _ckpt_path = args.ckpt
     WORKERS = args.workers
+    _ACTIVE = set(range(WORKERS))
     _sem = threading.Semaphore(WORKERS)
     _model_idx = 0
     print(f"[Gliss] Loading checkpoint {args.ckpt.name} on {_device} (workers={WORKERS})...", flush=True)
