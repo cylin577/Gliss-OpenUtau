@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
@@ -323,8 +324,15 @@ internal sealed class ConfigWindow : Window {
             int? workers = await FetchWorkerCount(new Uri(uri, "/health"));
             int concurrent = workers ?? 1;
 
-            // Minimal UST for a single C4 note, 16 steps default.
-            string ust = "[#SETTING]\nTempo=120\n\n[#0]\nLyric=a\nNoteNum=60\nLength=480\n\n[#TRACKEND]\n";
+            // Benchmark with the user's actual selected notes (capped for speed).
+            var benchNotes = notes;
+            var benchNoteCount = benchNotes.Count;
+            if (benchNoteCount > 16) {
+                benchNotes = benchNotes.Take(16).ToList();
+                benchNoteCount = 16;
+            }
+
+            string ust = ComputePitchEdit.BuildUst(project, part, benchNotes);
             var request = ComputePitchEdit.BuildRequest(settings, ust);
             var sw = Stopwatch.StartNew();
             await PostAsync(new Uri(uri, "/infer"), request, cts.Token);
@@ -337,7 +345,8 @@ internal sealed class ConfigWindow : Window {
                 ? " For faster rendering, select more notes together or restart the server with --workers N."
                 : " Increase --workers for more parallel batches (each worker costs ~1 checkpoint of RAM/VRAM).";
 
-            statusText.Text = $"Latency: {sw.ElapsedMilliseconds}ms. {concurrencyHint}{perfHint}";
+            string benchSuffix = totalNoteCountHint(benchNoteCount, notes.Count);
+            statusText.Text = $"Latency: {sw.ElapsedMilliseconds}ms ({benchSuffix}). {concurrencyHint}{perfHint}";
         } catch (HttpRequestException) {
             statusText.Text = "Cannot reach Gliss server. Start: python server/gliss_server.py --ckpt <path> --device cpu";
         } catch (OperationCanceledException) {
@@ -383,17 +392,25 @@ internal sealed class ConfigWindow : Window {
                 return;
             }
 
-            // Step 2: benchmark with a single test note.
+            // Step 2: benchmark with the user's actual selected notes (capped for speed).
             settings.Lang = LangValues[langBox.SelectedIndex];
             settings.Preset = SelectedPreset;
-            string ust = "[#SETTING]\nTempo=120\n\n[#0]\nLyric=a\nNoteNum=60\nLength=480\n\n[#TRACKEND]\n";
+
+            var benchNotes = notes;
+            var benchNoteCount = benchNotes.Count;
+            if (benchNoteCount > 16) {
+                benchNotes = benchNotes.Take(16).ToList();
+                benchNoteCount = 16;
+            }
+
+            string ust = ComputePitchEdit.BuildUst(project, part, benchNotes);
             var request = ComputePitchEdit.BuildRequest(settings, ust);
             var sw = Stopwatch.StartNew();
             await PostAsync(new Uri(uri, "/infer"), request, cts.Token);
             sw.Stop();
 
             // Step 3: show tuning dialog.
-            await ShowTuningDialog(currentWorkers.Value, sw.ElapsedMilliseconds, uri);
+            await ShowTuningDialog(currentWorkers.Value, sw.ElapsedMilliseconds, uri, benchNoteCount, notes.Count);
         } catch (HttpRequestException) {
             statusText.Text = "Cannot reach Gliss server for tuning.";
         } catch (OperationCanceledException) {
@@ -408,7 +425,7 @@ internal sealed class ConfigWindow : Window {
     }
 
     /// <summary>Modal dialog: show benchmark result and let user pick target worker count.</summary>
-    private async Task ShowTuningDialog(int currentWorkers, long latencyMs, Uri serverUri) {
+    private async Task ShowTuningDialog(int currentWorkers, long latencyMs, Uri serverUri, int benchNoteCount, int totalNoteCount) {
         var dialog = new Window {
             Title = "Tune Concurrent Workers",
             Width = 460,
@@ -422,9 +439,13 @@ internal sealed class ConfigWindow : Window {
             FontSize = 16,
         });
         panel.Children.Add(new TextBlock {
-            Text = $"Benchmark (1 note, 16 steps): {latencyMs}ms\n" +
-                   $"Current server workers: {currentWorkers}\n" +
-                   $"Each worker loads one full checkpoint (~124 MB RAM/VRAM).",
+            Text = benchNoteCount < totalNoteCount
+                ? $"Benchmark ({benchNoteCount} of {totalNoteCount} selected notes): {latencyMs}ms\n" +
+                  $"Current server workers: {currentWorkers}\n" +
+                  $"Each worker loads one full checkpoint (~124 MB RAM/VRAM)."
+                : $"Benchmark ({totalNoteCount} selected notes): {latencyMs}ms\n" +
+                  $"Current server workers: {currentWorkers}\n" +
+                  $"Each worker loads one full checkpoint (~124 MB RAM/VRAM).",
             TextWrapping = TextWrapping.Wrap,
         });
         var workersBox = new TextBox { Text = currentWorkers.ToString(), Width = 120 };
@@ -480,6 +501,13 @@ internal sealed class ConfigWindow : Window {
             }
         };
         await dialog.ShowDialog(this);
+    }
+
+    /// <summary>Human-readable benchmark note count suffix.</summary>
+    private static string totalNoteCountHint(int benchNoteCount, int totalNoteCount) {
+        return benchNoteCount < totalNoteCount
+            ? $"{benchNoteCount} of {totalNoteCount} notes (capped for speed)"
+            : $"{totalNoteCount} notes";
     }
 
     /// <summary>Queries GET /health and returns the server's worker count, or null on failure.</summary>
