@@ -299,13 +299,26 @@ internal sealed class ConfigWindow : Window {
             }
             settings.Lang = LangValues[langBox.SelectedIndex];
             settings.Device = DeviceValues[deviceBox.SelectedIndex];
-            // Minimal UST for a single C4 note, 16 steps default
+
+            // Ask the server how many concurrent workers it has.
+            int? workers = await FetchWorkerCount(new Uri(uri, "/health"));
+            int concurrent = workers ?? 1;
+
+            // Minimal UST for a single C4 note, 16 steps default.
             string ust = "[#SETTING]\nTempo=120\n\n[#0]\nLyric=a\nNoteNum=60\nLength=480\n\n[#TRACKEND]\n";
             var request = ComputePitchEdit.BuildRequest(settings, ust);
             var sw = Stopwatch.StartNew();
             await PostAsync(new Uri(uri, "/infer"), request, cts.Token);
             sw.Stop();
-            statusText.Text = $"Latency: {sw.ElapsedMilliseconds}ms. Server handles one request at a time. Maximum concurrent = 1. For faster rendering, select more notes together or use --device cuda with a compatible GPU.";
+
+            string concurrencyHint = concurrent <= 1
+                ? "Server handles one request at a time. Maximum concurrent = 1."
+                : $"Server accepts {concurrent} concurrent inference requests. Maximum concurrent = {concurrent}.";
+            string perfHint = concurrent <= 1
+                ? " For faster rendering, select more notes together or restart the server with --workers N."
+                : " Increase --workers for more parallel batches (each worker costs ~1 checkpoint of RAM/VRAM).";
+
+            statusText.Text = $"Latency: {sw.ElapsedMilliseconds}ms. {concurrencyHint}{perfHint}";
         } catch (HttpRequestException) {
             statusText.Text = "Cannot reach Gliss server. Start: python server/gliss_server.py --ckpt <path> --device cpu";
         } catch (OperationCanceledException) {
@@ -324,6 +337,21 @@ internal sealed class ConfigWindow : Window {
             runButton.IsEnabled = true;
             benchmarkButton.IsEnabled = true;
         }
+    }
+
+    /// <summary>Queries GET /health and returns the server's worker count, or null on failure.</summary>
+    private static async Task<int?> FetchWorkerCount(Uri healthUrl) {
+        try {
+            using var resp = await Client.GetAsync(healthUrl);
+            if (!resp.IsSuccessStatusCode) return null;
+            using var doc = await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync());
+            if (doc.RootElement.TryGetProperty("workers", out var w)) {
+                return w.GetInt32();
+            }
+        } catch {
+            // Ignore; benchmark still runs without knowing worker count.
+        }
+        return null;
     }
 
     private static async Task<InferResponse> PostAsync(Uri url, InferRequest request, CancellationToken token) {
